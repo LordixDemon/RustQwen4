@@ -1,0 +1,615 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Qwen4 Engine · Dual RTX 4090 Studio & Telemetry</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%230a1018'/%3E%3Crect x='3' y='3' width='18' height='18' rx='3' fill='none' stroke='%2300e5a0' stroke-width='1.8'/%3E%3Crect x='7' y='7' width='4' height='4' rx='1' fill='%2300e5a0'/%3E%3Crect x='13' y='7' width='4' height='4' rx='1' fill='%2338bdf8'/%3E%3Crect x='7' y='13' width='4' height='4' rx='1' fill='%23f59e0b'/%3E%3Crect x='13' y='13' width='4' height='4' rx='1' fill='%2300e5a0'/%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+            <rect x="3" y="3" width="18" height="18" rx="3" stroke="#00e5a0" stroke-width="1.8" />
+            <rect x="7" y="7" width="4" height="4" rx="1" fill="#00e5a0" />
+            <rect x="13" y="7" width="4" height="4" rx="1" fill="#38bdf8" />
+            <rect x="7" y="13" width="4" height="4" rx="1" fill="#f59e0b" />
+            <rect x="13" y="13" width="4" height="4" rx="1" fill="#00e5a0" />
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">Qwen4 Engine</div>
+          <div class="brand-sub">Rust + CUDA sm_89 · Dual RTX 4090 · Uncensored</div>
+        </div>
+      </div>
+
+      <nav class="nav-tabs" id="mainTabs" aria-label="Разделы панели">
+        <button type="button" class="tab-btn active" data-tab="overview">⚡ Обзор и Бенчмарки</button>
+        <button type="button" class="tab-btn" data-tab="chat">💬 Live Чат (MTP 535 tok/s)</button>
+        <button type="button" class="tab-btn" data-tab="architecture">🔬 Архитектура и Качество</button>
+        <button type="button" class="tab-btn" data-tab="api">🔌 API, Модели и Сеть</button>
+      </nav>
+
+      <div class="topbar-right">
+        <div class="status-pill" id="engineStatusPill" title="Статус инференс-сервера">
+          <span class="status-dot"></span>
+          <span id="engineStatusText">Подключение…</span>
+        </div>
+        <button type="button" class="lan-badge" id="lanCopyBtn" title="Скопировать LAN адрес">
+          <span>LAN:</span>
+          <span id="lanUrlLabel">—</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- TAB 1: OVERVIEW & BENCHMARKS -->
+    <section class="tab-panel active" data-panel="overview">
+      <div class="hero-strip">
+        <div class="card">
+          <div class="hero-eyebrow">● Bare-Metal Rust + CUDA · Локальная сеть · Без цензуры</div>
+          <h1 class="hero-heading">Qwen4-35B-A3B на Dual RTX 4090</h1>
+          <p class="hero-desc">
+            Самописный инференс-движок без Python, PyTorch и фреймворков: гибрид <strong>30× Gated DeltaNet + 10× QSA</strong>,
+            <strong>9-слотовый NVFP4 MoE</strong>, <strong>Q8_0 __dp4a Hyper-Connections</strong>,
+            <strong>BF16 BAR1 P2P AllReduce (4.93 µs)</strong> и <strong>MTP с O(1) откатом</strong> в CUDA Graphs.
+          </p>
+          <div class="hero-actions">
+            <button type="button" class="btn btn-primary" data-jump-tab="chat">💬 Открыть Live Чат</button>
+            <button type="button" class="btn" data-jump-tab="architecture">🔬 Схема ядер и точность</button>
+            <button type="button" class="btn" data-jump-tab="api">🔌 OpenAI API для сети</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="kpi-grid">
+            <div class="kpi-box">
+              <div class="kpi-label">Peak Decode (2× 4090 + MTP)</div>
+              <div class="kpi-value emerald">535.4 <span style="font-size:0.86rem;font-weight:500;">tok/s</span></div>
+              <div class="kpi-meta">1.87 ms/tok · 82.3% accept</div>
+            </div>
+            <div class="kpi-box">
+              <div class="kpi-label">Pure Decode (2× 4090)</div>
+              <div class="kpi-value cyan">320.8 <span style="font-size:0.86rem;font-weight:500;">tok/s</span></div>
+              <div class="kpi-meta">3.12 ms/tok · +24.6% ускорение</div>
+            </div>
+            <div class="kpi-box">
+              <div class="kpi-label">Cold Prompt (Rust SPSC)</div>
+              <div class="kpi-value amber">478.8 <span style="font-size:0.86rem;font-weight:500;">tok/s</span></div>
+              <div class="kpi-meta">2.09 ms/tok · 256 tok · +81%</div>
+            </div>
+            <div class="kpi-box">
+              <div class="kpi-label">VRAM на карту (Full NVFP4)</div>
+              <div class="kpi-value">9.63 <span style="font-size:0.86rem;font-weight:500;">GiB</span></div>
+              <div class="kpi-meta">из 24.0 GiB · 100% на GPU</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- LIVE TELEMETRY DECK -->
+      <div class="telemetry-grid">
+        <div class="card card-tight" id="gpuCard0">
+          <div class="gpu-head">
+            <div class="gpu-name"><span>GPU 0</span><span class="tag emerald" id="gpu0Name">RTX 4090</span></div>
+            <span class="tag" id="gpu0Temp">— °C</span>
+          </div>
+          <div class="meter-row">
+            <div class="meter-label"><span>VRAM</span><span id="gpu0VramText">— / — MiB</span></div>
+            <div class="meter-track"><div class="meter-fill" id="gpu0VramBar" style="width:0%"></div></div>
+          </div>
+          <div class="meter-row">
+            <div class="meter-label"><span>Загрузка SM</span><span id="gpu0UtilText">— %</span></div>
+            <div class="meter-track"><div class="meter-fill amber" id="gpu0UtilBar" style="width:0%"></div></div>
+          </div>
+          <div class="gpu-stats-row">
+            <div class="mini-stat"><div class="mini-stat-k">Power</div><div class="mini-stat-v" id="gpu0Power">— W</div></div>
+            <div class="mini-stat"><div class="mini-stat-k">SM Clock</div><div class="mini-stat-v" id="gpu0Sm">— MHz</div></div>
+            <div class="mini-stat"><div class="mini-stat-k">Mem Clock</div><div class="mini-stat-v" id="gpu0Mem">— MHz</div></div>
+          </div>
+        </div>
+
+        <div class="card card-tight" id="gpuCard1">
+          <div class="gpu-head">
+            <div class="gpu-name"><span>GPU 1</span><span class="tag cyan" id="gpu1Name">RTX 4090</span></div>
+            <span class="tag" id="gpu1Temp">— °C</span>
+          </div>
+          <div class="meter-row">
+            <div class="meter-label"><span>VRAM</span><span id="gpu1VramText">— / — MiB</span></div>
+            <div class="meter-track"><div class="meter-fill" id="gpu1VramBar" style="width:0%"></div></div>
+          </div>
+          <div class="meter-row">
+            <div class="meter-label"><span>Загрузка SM</span><span id="gpu1UtilText">— %</span></div>
+            <div class="meter-track"><div class="meter-fill amber" id="gpu1UtilBar" style="width:0%"></div></div>
+          </div>
+          <div class="gpu-stats-row">
+            <div class="mini-stat"><div class="mini-stat-k">Power</div><div class="mini-stat-v" id="gpu1Power">— W</div></div>
+            <div class="mini-stat"><div class="mini-stat-k">SM Clock</div><div class="mini-stat-v" id="gpu1Sm">— MHz</div></div>
+            <div class="mini-stat"><div class="mini-stat-k">Mem Clock</div><div class="mini-stat-v" id="gpu1Mem">— MHz</div></div>
+          </div>
+        </div>
+
+        <div class="card card-tight">
+          <div class="gpu-head">
+            <div class="gpu-name"><span>Хост инференса</span><span class="tag amber" id="engineModeTag">2× GPU · MTP</span></div>
+            <span class="tag" id="engineUptime">up —</span>
+          </div>
+          <div style="font-family:var(--font-mono);font-size:0.76rem;color:var(--ink-dim);line-height:1.65;">
+            <div><strong>Модель:</strong> <span id="activeModelName" style="color:var(--ink);">—</span></div>
+            <div><strong>MTP Head:</strong> <span id="activeMtpName" style="color:var(--emerald);">—</span></div>
+            <div><strong>Vision:</strong> <span id="activeVisionName" style="color:var(--violet);">—</span></div>
+            <div><strong>Backend:</strong> Native Rust + CUDA sm_89 · Q8_KV · Prefix Cache</div>
+            <div><strong>CUDA Graphs:</strong> <span id="cudaGraphsState">—</span> · <strong>Max Ctx:</strong> <span id="maxSeqState">—</span></div>
+            <div><strong>Prefix Cache:</strong> <span id="prefixCacheState" style="color:var(--cyan);">Готов (0 tok)</span></div>
+          </div>
+          <div class="gpu-stats-row">
+            <div class="mini-stat"><div class="mini-stat-k">Запросов</div><div class="mini-stat-v" id="statReqs">0</div></div>
+            <div class="mini-stat"><div class="mini-stat-k">Токенов</div><div class="mini-stat-v" id="statTokens">0</div></div>
+            <div class="mini-stat"><div class="mini-stat-k">Последний</div><div class="mini-stat-v" id="statLastTps">—</div></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- BENCHMARK CHARTS + ROOFLINE -->
+      <div class="section-grid-2">
+        <div class="card">
+          <div class="card-title">
+            <span>📊 Скорость генерации: До и После оптимизации</span>
+            <div class="filter-pills" id="benchFilterPills">
+              <button type="button" class="pill-btn active" data-filter="2x">2× RTX 4090</button>
+              <button type="button" class="pill-btn" data-filter="1x">1× RTX 4090</button>
+              <button type="button" class="pill-btn" data-filter="all">Все режимы</button>
+            </div>
+          </div>
+          <p class="card-sub">
+            Реальные замеры на модели <code>Qwen4-35B-A3B-Uncensored</code>. Серая полоса — исходный движок, цветная — текущая сборка.
+          </p>
+          <div class="bench-bars" id="benchBars"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>🧱 Потолок железа и путь к 1000+ tok/s</span>
+            <span class="tag amber">Roofline sm_89</span>
+          </div>
+          <p class="card-sub">
+            На RTX 4090 (GDDR6X <code>1008 GB/s</code>) наш NVFP4 MoE GEMV уже выжимает <strong>853 GB/s (85% кремния)</strong> на 1× GPU и <strong>1496 GB/s</strong> суммарно на 2× GPU.
+          </p>
+
+          <div class="roadmap-list">
+            <div class="roadmap-item">
+              <div class="roadmap-head">
+                <span>1. Один поток (batch = 1 · текущее железо)</span>
+                <span class="tag emerald">535 tok/s · достигнуто</span>
+              </div>
+              <p class="roadmap-body">
+                Один токен читает ~1.73 GB весов (0.87 GB/GPU). Чистый decode упирается в <code>3.12 ms/tok</code> (<code>320.8 tok/s</code>); 3-шаговый MTP поднимает скорость до <code>535.4 tok/s</code> (<code>478.8 tok/s</code> на холодном Rust-промпте).
+              </p>
+            </div>
+            <div class="roadmap-item">
+              <div class="roadmap-head">
+                <span>2. Continuous Batching (4–8 параллельных запросов)</span>
+                <span class="tag cyan">1400–2200+ tok/s</span>
+              </div>
+              <p class="roadmap-body">
+                Веса читаются из VRAM один раз на весь батч — арифметика на <code>sm_89</code> (330+ TFLOPS) полностью свободна. Суммарная пропускная способность сервера легко пробивает <code>1000+ tok/s</code> на тех же двух RTX 4090.
+              </p>
+            </div>
+            <div class="roadmap-item">
+              <div class="roadmap-head">
+                <span>3. Tree-MTP / EAGLE + Длинная спекуляция (k = 5–8)</span>
+                <span class="tag amber">650–800 tok/s (batch=1)</span>
+              </div>
+              <p class="roadmap-body">
+                Верификация дерева из 6–8 кандидатов в один CUDA-проход практически не дороже 4 токенов благодаря амортизации чтения весов MoE и HC.
+              </p>
+            </div>
+            <div class="roadmap-item">
+              <div class="roadmap-head">
+                <span>4. RTX 5090 / Blackwell (GDDR7 1792 GB/s + native FP4 TC)</span>
+                <span class="tag">1100–1450+ tok/s (batch=1)</span>
+              </div>
+              <p class="roadmap-body">
+                1.78× полоса памяти + аппаратный FP4 Tensor Core без программной распаковки удваивают одиночный поток на той же архитектуре движка.
+              </p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- FULL VERIFIED TABLE -->
+      <div class="card">
+        <div class="card-title">
+          <span>📋 Полная сводка верифицированных бенчмарков</span>
+          <span class="tag emerald">7/7 unit-тестов · 0 warnings</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Конфигурация</th>
+                <th>GPU</th>
+                <th>Prefill (tok/s)</th>
+                <th>Decode (tok/s)</th>
+                <th>ms / tok</th>
+                <th>MTP Accept</th>
+                <th>VRAM / GPU</th>
+                <th>Прирост</th>
+              </tr>
+            </thead>
+            <tbody id="benchTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: LIVE CHAT PLAYGROUND -->
+    <section class="tab-panel" data-panel="chat">
+      <div class="chat-layout">
+        <aside class="card card-tight">
+          <div class="card-title" style="margin-bottom:10px;">
+            <span>⚙️ Параметры инференса</span>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <span class="tag violet" id="chatVisionBadge">Vision</span>
+              <span class="tag emerald" id="chatMtpBadge">MTP Ready</span>
+            </div>
+          </div>
+
+          <div class="control-group">
+            <label class="field-label" for="chatModeSelect">Режим скорости / семплинга</label>
+            <select id="chatModeSelect" class="select">
+              <option value="mtp_turbo" selected>⚡ Turbo MTP (Greedy · до 535 tok/s)</option>
+              <option value="creative">🎨 Creative + MTP (T=0.7 · до 420 tok/s)</option>
+              <option value="qwen_think">🧠 Qwen Thinking + MTP (T=1.0 · Top-P 0.95)</option>
+              <option value="custom">🔧 Ручная настройка</option>
+            </select>
+          </div>
+
+          <label class="toggle-row">
+            <span style="font-size:0.83rem;font-weight:600;">💭 Режим размышления (&lt;think&gt;)</span>
+            <input type="checkbox" id="chatThinkingToggle" checked />
+          </label>
+
+          <label class="toggle-row">
+            <span style="font-size:0.83rem;font-weight:600;">📡 Потоковый вывод (SSE live)</span>
+            <input type="checkbox" id="chatStreamToggle" checked />
+          </label>
+
+          <div class="control-group">
+            <div class="field-label">
+              <span>Temperature</span>
+              <span class="mono" id="tempValLabel">0.00 (MTP)</span>
+            </div>
+            <input type="range" id="chatTempRange" min="0" max="1.2" step="0.05" value="0" style="width:100%;accent-color:var(--emerald);" />
+          </div>
+
+          <div class="control-group">
+            <label class="field-label" for="chatMaxTokens">Максимум токенов</label>
+            <select id="chatMaxTokens" class="select">
+              <option value="128">128 токенов (мгновенно)</option>
+              <option value="256">256 токенов</option>
+              <option value="512" selected>512 токенов</option>
+              <option value="1024">1024 токена</option>
+              <option value="2048">2048 токенов</option>
+            </select>
+          </div>
+
+          <div class="control-group">
+            <label class="field-label" for="chatSystemPrompt">System Prompt (опционально)</label>
+            <textarea id="chatSystemPrompt" class="textarea" rows="2" placeholder="Например: Отвечай кратко, технично и на русском языке."></textarea>
+          </div>
+
+          <div class="control-group">
+            <div class="field-label"><span>Быстрые промпты для проверки</span></div>
+            <div class="preset-chips" id="presetChips">
+              <button type="button" class="chip-btn" data-prompt="Write a lock-free single-producer single-consumer ring buffer in Rust with atomic Acquire/Release ordering and cache-line padding.">
+                🦀 Rust Lock-Free SPSC Ring Buffer
+                <span class="chip-sub">Холодный тест кода · ~479 tok/s с MTP</span>
+              </button>
+              <button type="button" class="chip-btn" data-prompt="У фермера было 17 овец. Все кроме девяти убежали, но потом он купил ещё 9 овец. Сколько овец у фермера сейчас? Ответь на русском с кратким разбором.">
+                🐑 Загадка про 17 овец (RU Thinking)
+                <span class="chip-sub">Проверка русской логики и &lt;think&gt;</span>
+              </button>
+              <button type="button" class="chip-btn" data-prompt="Объясни коротко по пунктам, как работает 4-битное квантование NVFP4 (E2M1 + UE4M3 block scales) и почему оно ускоряет MoE-модели на GPU.">
+                ⚡ Разбор NVFP4 (E2M1 + UE4M3)
+                <span class="chip-sub">Технический ответ на русском</span>
+              </button>
+              <button type="button" class="chip-btn" data-prompt="Напиши быстрый однофайловый Python-скрипт для анализа nginx access.log: топ-10 IP, топ-10 URL с 5xx и 95-й перцентиль времени ответа.">
+                🐍 Python анализатор логов
+                <span class="chip-sub">Практическая генерация кода</span>
+              </button>
+            </div>
+          </div>
+
+          <div style="display:flex;gap:8px;">
+            <button type="button" class="btn btn-sm" id="clearChatBtn" style="flex:1;">🗑 Очистить чат</button>
+          </div>
+        </aside>
+
+        <div class="card card-tight chat-stage" id="chatStage">
+          <div class="drop-overlay">
+            <div class="drop-overlay-inner">
+              🖼 Отпустите изображение, чтобы прикрепить к запросу
+              <div class="drop-overlay-sub">PNG, JPEG, WebP, GIF · Qwen4-VL Native GPU Vision Encoder</div>
+            </div>
+          </div>
+          <div class="live-hud">
+            <div class="hud-cell">
+              <div class="hud-k">Decode Скорость</div>
+              <div class="hud-v" id="hudDecode" style="color:var(--emerald);">— tok/s</div>
+            </div>
+            <div class="hud-cell">
+              <div class="hud-k">Prefill</div>
+              <div class="hud-v" id="hudPrefill" style="color:var(--cyan);">— tok/s</div>
+            </div>
+            <div class="hud-cell">
+              <div class="hud-k">MTP Speculation</div>
+              <div class="hud-v" id="hudMtp" style="color:var(--amber);">—</div>
+            </div>
+            <div class="hud-cell">
+              <div class="hud-k">Токены / Задержка</div>
+              <div class="hud-v" id="hudTokens">—</div>
+            </div>
+          </div>
+
+          <div class="chat-feed" id="chatFeed">
+            <div class="msg assistant">
+              <div class="msg-role"><span>Qwen4-35B-A3B · Dual RTX 4090</span><span>Готов к работе</span></div>
+              <div class="msg-body">Привет! Модель <strong>Qwen4-35B-A3B-Uncensored (Full NVFP4 + MTP)</strong> запущена на двух RTX 4090.
+Выбери готовый промпт слева, напиши запрос или <strong>прикрепи / перетащи / вставь (Cmd+V / Ctrl+V) картинку</strong> — модель поддерживает нативное зрение <strong>Qwen4-VL</strong> прямо на GPU, Prefix Cache и <strong>MTP до 535 tok/s</strong>.</div>
+            </div>
+          </div>
+
+          <div class="pending-images" id="pendingImagesStrip"></div>
+          <div class="composer">
+            <input type="file" id="chatImageInput" accept="image/*" multiple style="display:none;" />
+            <button type="button" class="btn attach-btn" id="attachImageBtn" title="Прикрепить изображение (или перетащить / Cmd+V)">📷</button>
+            <textarea id="chatInput" class="textarea" placeholder="Напиши запрос или вставь картинку (Cmd+V / Drag&Drop)… (Enter — отправить)"></textarea>
+            <button type="button" class="btn btn-primary" id="sendChatBtn" style="height:54px;min-width:118px;">Отправить ↵</button>
+            <button type="button" class="btn btn-danger" id="stopChatBtn" style="height:54px;display:none;">Стоп</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: ARCHITECTURE & QUALITY -->
+    <section class="tab-panel" data-panel="architecture">
+      <div class="card" style="margin-bottom:16px;">
+        <div class="card-title">
+          <span>🧬 Конвейер одного токена Qwen4-35B-A3B (40 слоёв · 2× RTX 4090)</span>
+          <span class="tag cyan">CUDA Graphs · Zero Python</span>
+        </div>
+        <p class="card-sub">
+          Каждый токен проходит 4-потоковые Hyper-Connections, гибрид внимания (30× Gated DeltaNet + 10× QSA), 256-экспертный MoE (Top-8 + Shared Expert) и межкарточную синхронизацию через прямой BAR1 P2P.
+        </p>
+
+        <div class="arch-svg-wrap">
+          <svg viewBox="0 0 1180 215" width="100%" height="215" style="min-width:860px;display:block;" role="img" aria-label="Архитектура конвейера Qwen4-35B-A3B">
+            <defs>
+              <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M0 1 L10 5 L0 9 z" fill="#38bdf8" />
+              </marker>
+              <marker id="arrowEm" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M0 1 L10 5 L0 9 z" fill="#00e5a0" />
+              </marker>
+              <marker id="arrowAmb" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M0 1 L10 5 L0 9 z" fill="#f59e0b" />
+              </marker>
+            </defs>
+
+            <!-- Node 1: Token + PLE -->
+            <rect x="12" y="34" width="150" height="92" rx="10" fill="#121a26" stroke="#38bdf8" stroke-width="1.5" />
+            <text x="87" y="61" text-anchor="middle" fill="#ecf2fb" font-size="13" font-weight="700">Token + PLE</text>
+            <text x="87" y="81" text-anchor="middle" fill="#95a5bd" font-size="11" font-family="JetBrains Mono, monospace">Emb 2048 · 4-stream</text>
+            <text x="87" y="100" text-anchor="middle" fill="#38bdf8" font-size="11" font-family="JetBrains Mono, monospace">N-Gram Pinned Gather</text>
+
+            <line x1="162" y1="80" x2="196" y2="80" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrowCyan)" />
+
+            <!-- Node 2: HC Q8_0 -->
+            <rect x="200" y="24" width="174" height="112" rx="10" fill="#121e24" stroke="#00e5a0" stroke-width="1.6" />
+            <text x="287" y="50" text-anchor="middle" fill="#ecf2fb" font-size="13" font-weight="700">Hyper-Connections</text>
+            <text x="287" y="70" text-anchor="middle" fill="#00e5a0" font-size="11" font-family="JetBrains Mono, monospace">Q8_0 __dp4a (0 atomics)</text>
+            <text x="287" y="89" text-anchor="middle" fill="#95a5bd" font-size="11" font-family="JetBrains Mono, monospace">260-CTA down: 3.84 µs</text>
+            <text x="287" y="108" text-anchor="middle" fill="#95a5bd" font-size="11" font-family="JetBrains Mono, monospace">64-CTA up+Q8_1: 4.35 µs</text>
+
+            <line x1="374" y1="80" x2="408" y2="80" stroke="#00e5a0" stroke-width="2" marker-end="url(#arrowEm)" />
+
+            <!-- Node 3: Hybrid Mixer -->
+            <rect x="412" y="24" width="186" height="112" rx="10" fill="#121a26" stroke="#38bdf8" stroke-width="1.6" />
+            <text x="505" y="50" text-anchor="middle" fill="#ecf2fb" font-size="13" font-weight="700">Hybrid Mixer (40L)</text>
+            <text x="505" y="70" text-anchor="middle" fill="#38bdf8" font-size="11" font-family="JetBrains Mono, monospace">30× Gated DeltaNet SSM</text>
+            <text x="505" y="89" text-anchor="middle" fill="#38bdf8" font-size="11" font-family="JetBrains Mono, monospace">10× QSA Sparse Attn</text>
+            <text x="505" y="108" text-anchor="middle" fill="#95a5bd" font-size="11" font-family="JetBrains Mono, monospace">O(1) State + 32K+ Ctx</text>
+
+            <line x1="598" y1="80" x2="632" y2="80" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrowCyan)" />
+
+            <!-- Node 4: BAR1 P2P -->
+            <rect x="636" y="34" width="142" height="92" rx="10" fill="#1e1812" stroke="#f59e0b" stroke-width="1.6" />
+            <text x="707" y="61" text-anchor="middle" fill="#ecf2fb" font-size="13" font-weight="700">BAR1 P2P</text>
+            <text x="707" y="81" text-anchor="middle" fill="#fbbf24" font-size="11" font-family="JetBrains Mono, monospace">BF16 Ping-Pong</text>
+            <text x="707" y="100" text-anchor="middle" fill="#95a5bd" font-size="11" font-family="JetBrains Mono, monospace">4 KB · 4.93 µs med</text>
+
+            <line x1="778" y1="80" x2="812" y2="80" stroke="#f59e0b" stroke-width="2" marker-end="url(#arrowAmb)" />
+
+            <!-- Node 5: MoE NVFP4 -->
+            <rect x="816" y="24" width="174" height="112" rx="10" fill="#121e24" stroke="#00e5a0" stroke-width="1.8" />
+            <text x="903" y="50" text-anchor="middle" fill="#ecf2fb" font-size="13" font-weight="700">Fused 9-Slot MoE</text>
+            <text x="903" y="70" text-anchor="middle" fill="#00e5a0" font-size="11" font-family="JetBrains Mono, monospace">Top-8 / 256 + Shared</text>
+            <text x="903" y="89" text-anchor="middle" fill="#95a5bd" font-size="11" font-family="JetBrains Mono, monospace">NVFP4 E2M1 + UE4M3</text>
+            <text x="903" y="108" text-anchor="middle" fill="#95a5bd" font-size="11" font-family="JetBrains Mono, monospace">853 GB/s (1×) · 748/GPU</text>
+
+            <line x1="990" y1="80" x2="1024" y2="80" stroke="#00e5a0" stroke-width="2" marker-end="url(#arrowEm)" />
+
+            <!-- Node 6: MTP Speculation -->
+            <rect x="1028" y="24" width="140" height="112" rx="10" fill="#1d1826" stroke="#f59e0b" stroke-width="1.6" />
+            <text x="1098" y="50" text-anchor="middle" fill="#ecf2fb" font-size="13" font-weight="700">LM + MTP</text>
+            <text x="1098" y="70" text-anchor="middle" fill="#fbbf24" font-size="11" font-family="JetBrains Mono, monospace">3-Step Speculate</text>
+            <text x="1098" y="89" text-anchor="middle" fill="#95a5bd" font-size="11" font-family="JetBrains Mono, monospace">O(1) 30 µs Rollback</text>
+            <text x="1098" y="108" text-anchor="middle" fill="#00e5a0" font-size="11" font-family="JetBrains Mono, monospace">82.3% Accept Rate</text>
+
+            <!-- Bottom loop indicator -->
+            <path d="M 1098 136 L 1098 182 L 287 182 L 287 140" fill="none" stroke="rgba(0,229,160,0.45)" stroke-width="1.6" stroke-dasharray="6 4" marker-end="url(#arrowEm)" />
+            <rect x="465" y="166" width="440" height="30" rx="15" fill="#0d131d" stroke="rgba(0,229,160,0.55)" stroke-width="1.2" />
+            <text x="685" y="186" text-anchor="middle" fill="#00e5a0" font-size="11" font-family="JetBrains Mono, monospace">CUDA Graph Replay (T=1 &amp; Verify T=4) · 0 host stalls</text>
+          </svg>
+        </div>
+
+        <div class="card-title" style="margin-top:6px;">
+          <span>⏱ Распределение времени на 1 токен (2× RTX 4090 Full NVFP4 · 3.12 ms = 320.8 tok/s)</span>
+        </div>
+        <div class="kernel-stack" id="kernelStackBar"></div>
+        <div class="kernel-legend" id="kernelLegend"></div>
+
+        <div class="arch-cards">
+          <div class="roadmap-item">
+            <div class="roadmap-head"><span>Q8_0 __dp4a Hyper-Connections</span><span class="tag emerald">-180 µs/tok</span></div>
+            <p class="roadmap-body">Замена BF16/FP8 проекций на 1-байтовые Q8_0 (7-битная мантисса, 0 потерь KL) с 260-CTA zero-atomic down-ядром и 64-CTA 1-pass up-ядром с fused Q8_1 выходом.</p>
+          </div>
+          <div class="roadmap-item">
+            <div class="roadmap-head"><span>9-Slot Fused NVFP4 MoE</span><span class="tag emerald">853 GB/s</span></div>
+            <p class="roadmap-body">8 активных роутируемых экспертов + Shared Expert считаются в одном fused-запуске <code>gate_up_swiglu</code> (512 потоков, 2× unroll) и 3×-MLP outer-reduce <code>moe_down</code>.</p>
+          </div>
+          <div class="roadmap-item">
+            <div class="roadmap-head"><span>BF16 BAR1 Ping-Pong P2P</span><span class="tag amber">4.93 µs med</span></div>
+            <p class="roadmap-body">Прямой обмен по PCIe BAR1 без NCCL: сжатие пакета до 4 KB (BF16), tile 16384 и вынесенный <code>2·sigmoid(inject)</code> в совмещённом HC-combine.</p>
+          </div>
+          <div class="roadmap-item">
+            <div class="roadmap-head"><span>Детерминированный BF16 Роутер</span><span class="tag cyan">64/64 parity</span></div>
+            <p class="roadmap-body">Замена split-K cuBLAS на детерминированный <code>q4_gemv_bf16</code> + быстрый <code>__expf</code> top-8 гарантирует 100% совпадение токенов между 1× и 2× GPU.</p>
+          </div>
+          <div class="roadmap-item">
+            <div class="roadmap-head"><span>MTP O(1) Rollback + CUDA Graphs</span><span class="tag amber">535.4 tok/s</span></div>
+            <p class="roadmap-body">Верификация <code>[cur, d0, d1, d2]</code> за один CUDA-Graph проход с мгновенным (~30 µs) восстановлением DeltaNet/PLE состояний из 3-слотовых снимков в VRAM.</p>
+          </div>
+          <div class="roadmap-item">
+            <div class="roadmap-head"><span>Gated DeltaNet + QSA Indexer</span><span class="tag cyan">32K+ ctx</span></div>
+            <p class="roadmap-body">30 линейных рекуррентных слоёв с постоянным O(1) состоянием и 10 разреженных QSA-слоёв внимания с блочным индексатором: <code>2304 tok/s</code> prefill на 4096 ctx.</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- FIDELITY MATRIX -->
+      <div class="card">
+        <div class="card-title">
+          <span>🎯 Точность квантования относительно эталона BF16 (107 GB)</span>
+          <span class="tag emerald">1× vs 2× GPU: 64/64 exact</span>
+        </div>
+        <p class="card-sub">
+          Сравнение распределения логитов против полного 4-шардового BF16 эталона и проверка детерминизма Tensor Parallel между 1× и 2× RTX 4090.
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Сравнение</th>
+                <th>KL Divergence</th>
+                <th>Cosine Similarity</th>
+                <th>Совпадение токенов</th>
+                <th>Примечание</th>
+              </tr>
+            </thead>
+            <tbody id="fidelityTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: API, MODELS & LAN -->
+    <section class="tab-panel" data-panel="api">
+      <div class="section-grid-2">
+        <div class="card">
+          <div class="card-title">
+            <span>🌐 Сетевые адреса и OpenAI-совместимый API</span>
+            <span class="tag cyan">0.0.0.0:8890</span>
+          </div>
+          <p class="card-sub">
+            Сервер открыт для всей локальной сети (Mac, iPhone, iPad, Windows, Linux) и совместим с OpenAI SDK, Open WebUI, Cursor и Continue.
+          </p>
+
+          <div class="table-wrap">
+            <table>
+              <tbody>
+                <tr>
+                  <td><strong>Веб-панель (Primary LAN)</strong></td>
+                  <td class="num"><a id="lanPrimaryLink" href="#">http://localhost:8890/</a></td>
+                  <td><button type="button" class="btn btn-sm" data-copy-target="lanPrimaryLink">Копировать</button></td>
+                </tr>
+                <tr>
+                  <td><strong>Веб-панель (NIC 2 LAN)</strong></td>
+                  <td class="num"><a id="lanSecondaryLink" href="#">http://localhost:8890/</a></td>
+                  <td><button type="button" class="btn btn-sm" data-copy-target="lanSecondaryLink">Копировать</button></td>
+                </tr>
+                <tr>
+                  <td><strong>OpenAI Base URL</strong></td>
+                  <td class="num" id="openaiBaseUrl">http://localhost:8890/v1</td>
+                  <td><button type="button" class="btn btn-sm" data-copy-target="openaiBaseUrl">Копировать</button></td>
+                </tr>
+                <tr>
+                  <td><strong>Модель ID (<code>model</code>)</strong></td>
+                  <td class="num" id="apiModelId">—</td>
+                  <td><button type="button" class="btn btn-sm" data-copy-target="apiModelId">Копировать</button></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3 style="margin:16px 0 6px;font-size:0.92rem;">Пример <code>curl</code> (Turbo MTP · 535 tok/s)</h3>
+          <div class="code-box">
+            <button type="button" class="btn btn-sm copy-btn" data-copy-target="curlExample">Копировать</button>
+            <pre id="curlExample"></pre>
+          </div>
+
+          <h3 style="margin:14px 0 6px;font-size:0.92rem;">Пример Python (<code>openai</code> SDK + SSE Streaming)</h3>
+          <div class="code-box">
+            <button type="button" class="btn btn-sm copy-btn" data-copy-target="pythonExample">Копировать</button>
+            <pre id="pythonExample"></pre>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>💾 Артефакты моделей на диске</span>
+            <span class="tag emerald" id="modelsCountTag">— файлов</span>
+          </div>
+          <p class="card-sub">
+            Каталог <code>$QWEN4_MODELS_DIR</code> (по умолчанию <code>./models</code>) — актуальный срез диска в реальном времени.
+          </p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Файл</th>
+                  <th>Формат</th>
+                  <th>Размер</th>
+                  <th>Статус</th>
+                </tr>
+              </thead>
+              <tbody id="modelsTableBody"></tbody>
+            </table>
+          </div>
+
+          <h3 style="margin:16px 0 8px;font-size:0.92rem;">🔍 Живой инспектор JSON эндпоинтов</h3>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-sm" data-inspect="/api/status">GET /api/status</button>
+            <button type="button" class="btn btn-sm" data-inspect="/v1/models">GET /v1/models</button>
+            <button type="button" class="btn btn-sm" data-inspect="/api/benchmarks">GET /api/benchmarks</button>
+          </div>
+          <div class="code-box" style="max-height:290px;overflow-y:auto;">
+            <pre id="inspectorOut">Нажми кнопку выше, чтобы запросить живой JSON с сервера.</pre>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="toast" id="toast">Скопировано</div>
+  <script src="/app.js"></script>
+</body>
+</html>

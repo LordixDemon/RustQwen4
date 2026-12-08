@@ -1,0 +1,28 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Runtime logs, PIDs & local model directories/weights
+server.log
+server.pid
+*.log
+*.pid
+/models
+models/
+*.gguf
+*.nvfp4
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.onnx
+
+# OS & IDE files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
