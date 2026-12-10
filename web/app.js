@@ -342,11 +342,11 @@
   -H "Content-Type: application/json" \\
   -d '{
     "model": "${st.engine.model_label}",
-    "temperature": 0.0,
-    "thinking": true,
-    "max_tokens": 256,
+    "temperature": 0.6,
+    "reasoning_effort": "ultra",
+    "max_tokens": 16384,
     "messages": [
-      {"role": "user", "content": "Напиши быстрый quicksort на Rust"}
+      {"role": "user", "content": "Напиши быстрый lock-free ring buffer на Rust"}
     ]
   }' | jq .`;
     $("curlExample").textContent = curlText;
@@ -421,6 +421,7 @@ for chunk in stream:
   function syncModeControls() {
     const mode = $("chatModeSelect").value;
     const tempRange = $("chatTempRange");
+    const effortSel = $("chatEffortSelect");
     const thinkToggle = $("chatThinkingToggle");
     if (mode === "mtp_turbo") {
       tempRange.value = "0";
@@ -428,9 +429,25 @@ for chunk in stream:
       tempRange.value = "0.7";
     } else if (mode === "qwen_think") {
       tempRange.value = "1.0";
-      thinkToggle.checked = true;
+      if (effortSel && effortSel.value === "off") effortSel.value = "high";
+      if (thinkToggle) thinkToggle.checked = true;
     }
     updateTempLabel();
+  }
+
+  function syncEffortControls() {
+    const effortSel = $("chatEffortSelect");
+    const thinkToggle = $("chatThinkingToggle");
+    const maxTokSel = $("chatMaxTokens");
+    if (!effortSel) return;
+    const eff = effortSel.value;
+    if (thinkToggle) thinkToggle.checked = eff !== "off";
+    if (maxTokSel) {
+      const cur = parseInt(maxTokSel.value || "2048", 10);
+      if (eff === "ultra" && cur < 32768) maxTokSel.value = "32768";
+      else if (eff === "max" && cur < 16384) maxTokSel.value = "16384";
+      else if (eff === "xhigh" && cur < 8192) maxTokSel.value = "8192";
+    }
   }
 
   function updateTempLabel() {
@@ -564,10 +581,20 @@ for chunk in stream:
       timings.mtp_drafted > 0
         ? `<span class="tag amber">MTP ${timings.mtp_accept_pct.toFixed(1)}% (${timings.mtp_accepted}/${timings.mtp_drafted})</span>`
         : `<span class="tag">Без MTP</span>`;
+    const effortTag = timings.reasoning_effort
+      ? `<span class="tag ${["ultra", "max", "xhigh"].includes(timings.reasoning_effort) ? "violet" : ""}">${
+          timings.reasoning_effort === "ultra"
+            ? `🚀 ULTRA${timings.think_extensions > 0 ? ` ×${timings.think_extensions}` : ""}`
+            : timings.reasoning_effort === "max"
+              ? `💎 MAX${timings.think_extensions > 0 ? ` ×${timings.think_extensions}` : ""}`
+              : timings.reasoning_effort.toUpperCase()
+        }${timings.thinking_tokens > 0 ? ` (${timings.thinking_tokens} think)` : ""}</span>`
+      : "";
     el.style.display = "flex";
     el.innerHTML = `
       <span class="tag emerald">Decode: ${timings.decode_tok_per_s.toFixed(1)} tok/s (${msPerTok.toFixed(2)} ms/tok)</span>
       <span class="tag cyan">Prefill: ${timings.prefill_tok_per_s.toFixed(0)} tok/s (${timings.prefill_ms.toFixed(1)} ms)</span>
+      ${effortTag}
       ${timings.vision_tokens > 0 ? `<span class="tag violet">Vision: ${timings.vision_encode_ms > 0 ? `${timings.vision_encode_ms.toFixed(1)} ms` : "cache"} (${timings.vision_tokens} tok)</span>` : ""}
       ${timings.cached_tokens > 0 ? `<span class="tag emerald">Cache: ${timings.cache_hit_pct.toFixed(0)}% (${timings.cached_tokens} tok)</span>` : ""}
       ${mtpPart}
@@ -598,10 +625,11 @@ for chunk in stream:
       renderPendingImages();
     }
 
-    const thinking = $("chatThinkingToggle").checked;
+    const reasoningEffort = ($("chatEffortSelect") && $("chatEffortSelect").value) || ($("chatThinkingToggle").checked ? "high" : "off");
+    const thinking = reasoningEffort !== "off";
     const useStream = $("chatStreamToggle").checked;
     const temperature = parseFloat($("chatTempRange").value || "0");
-    const maxTokens = parseInt($("chatMaxTokens").value || "512", 10);
+    const maxTokens = parseInt($("chatMaxTokens").value || "2048", 10);
     const sysPrompt = ($("chatSystemPrompt").value || "").trim();
 
     appendUserBubble(text, attached);
@@ -633,6 +661,7 @@ for chunk in stream:
       messages,
       max_tokens: maxTokens,
       temperature,
+      reasoning_effort: reasoningEffort,
       thinking,
       stream: useStream,
     };
@@ -654,6 +683,9 @@ for chunk in stream:
         const decoder = new TextDecoder("utf-8");
         let buf = "";
         let rawAccum = "";
+        let thinkAccum = "";
+        let contentAccum = "";
+        let gotSeparateReasoning = false;
         let finalTimings = null;
         let finalUsage = null;
         let tokenCount = 0;
@@ -682,19 +714,35 @@ for chunk in stream:
 
             const choice = obj.choices && obj.choices[0];
             const delta = choice && choice.delta;
-            if (delta && typeof delta.content === "string" && delta.content.length > 0) {
+            const rPart = delta && typeof delta.reasoning_content === "string" ? delta.reasoning_content : "";
+            const cPart = delta && typeof delta.content === "string" ? delta.content : "";
+            if (rPart.length > 0 || cPart.length > 0) {
               if (tFirst === null) tFirst = performance.now();
               tokenCount += 1;
-              rawAccum += delta.content;
-              const split = splitThinkStream(rawAccum, thinking);
-              if (split.think) {
+              if (rPart.length > 0) {
+                gotSeparateReasoning = true;
+                thinkAccum += rPart;
                 bubble.thinkBox.style.display = "block";
-                if (!split.closed) bubble.thinkBox.open = true;
-                else bubble.thinkBox.open = false;
-                bubble.thinkContent.textContent = split.think;
+                bubble.thinkBox.open = true;
+                bubble.thinkContent.textContent = thinkAccum;
               }
-              if (split.answer) {
-                bubble.body.textContent = split.answer;
+              if (cPart.length > 0) {
+                if (gotSeparateReasoning) {
+                  contentAccum += cPart;
+                  bubble.thinkBox.open = false;
+                  bubble.body.textContent = contentAccum;
+                } else {
+                  rawAccum += cPart;
+                  const split = splitThinkStream(rawAccum, thinking);
+                  if (split.think) {
+                    bubble.thinkBox.style.display = "block";
+                    bubble.thinkBox.open = !split.closed;
+                    bubble.thinkContent.textContent = split.think;
+                  }
+                  if (split.answer) {
+                    bubble.body.textContent = split.answer;
+                  }
+                }
               }
               const elapsedS = Math.max(0.001, (performance.now() - tFirst) / 1000);
               const liveTps = tokenCount / elapsedS;
@@ -705,13 +753,23 @@ for chunk in stream:
           }
         }
 
-        const split = splitThinkStream(rawAccum, thinking);
-        if (split.think) {
-          bubble.thinkBox.style.display = "block";
-          bubble.thinkBox.open = false;
-          bubble.thinkContent.textContent = split.think;
+        let finalAnswer = "";
+        if (gotSeparateReasoning) {
+          if (thinkAccum) {
+            bubble.thinkBox.style.display = "block";
+            bubble.thinkBox.open = false;
+            bubble.thinkContent.textContent = thinkAccum;
+          }
+          finalAnswer = contentAccum;
+        } else {
+          const split = splitThinkStream(rawAccum, thinking);
+          if (split.think) {
+            bubble.thinkBox.style.display = "block";
+            bubble.thinkBox.open = false;
+            bubble.thinkContent.textContent = split.think;
+          }
+          finalAnswer = split.answer || (split.closed ? "" : rawAccum);
         }
-        const finalAnswer = split.answer || (split.closed ? "" : rawAccum);
         bubble.body.innerHTML = renderRichText(finalAnswer);
         bubble.liveState.textContent = "Готово";
         bubble.liveState.style.color = "var(--emerald)";
@@ -806,6 +864,10 @@ for chunk in stream:
     });
 
     $("chatModeSelect").addEventListener("change", syncModeControls);
+    if ($("chatEffortSelect")) {
+      $("chatEffortSelect").addEventListener("change", syncEffortControls);
+      syncEffortControls();
+    }
     $("chatTempRange").addEventListener("input", () => {
       $("chatModeSelect").value = "custom";
       updateTempLabel();
@@ -896,7 +958,7 @@ for chunk in stream:
 
     loadBenchmarks();
     pollStatus();
-    setInterval(pollStatus, 2500);
+    setInterval(pollStatus, 1500);
   }
 
   document.addEventListener("DOMContentLoaded", init);

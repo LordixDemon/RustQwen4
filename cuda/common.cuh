@@ -9,10 +9,19 @@
 #define WARP_SIZE 32
 
 // Raw GGML Q8_0 block (34 bytes on disk / CPU)
+#ifdef _MSC_VER
+#pragma pack(push, 1)
+struct block_q8_0_raw {
+    uint16_t d_bits; // IEEE fp16
+    int8_t qs[32];
+};
+#pragma pack(pop)
+#else
 struct __attribute__((packed)) block_q8_0_raw {
     uint16_t d_bits; // IEEE fp16
     int8_t qs[32];
 };
+#endif
 
 static_assert(sizeof(block_q8_0_raw) == 34, "block_q8_0_raw must be 34 bytes");
 

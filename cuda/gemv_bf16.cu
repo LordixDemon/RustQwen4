@@ -3,6 +3,137 @@
 #include <cublas_v2.h>
 #include <cstdio>
 
+// Cooperative 8-warp-per-row zero-loop BF16 GEMV for tiny-row k_cols == 2048 (dn.beta_alpha [64, 2048]!)
+// 256 threads x 8 bf16 = 2048 weights in ONE single coalesced pass!
+template <int T_TILE>
+__global__ void gemv_bf16_coop8_k2048_kernel(
+    const uint16_t* __restrict__ w_bf16,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    float scale,
+    int n_rows,
+    int n_tokens)
+{
+    int row = blockIdx.x;
+    int tok0 = blockIdx.y * T_TILE;
+    if (row >= n_rows) return;
+    int lane = threadIdx.x; // 0..31
+    int wid  = threadIdx.y; // 0..7
+    int tid  = wid * 32 + lane; // 0..255 -> 256 * 8 = 2048 bf16 in ONE shot!
+
+    const uint4* wr4 = reinterpret_cast<const uint4*>(
+        reinterpret_cast<const __nv_bfloat16*>(w_bf16) + (int64_t)row * 2048);
+    uint4 w8 = wr4[tid];
+    const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&w8);
+    float2 wf0 = __bfloat1622float2(wb[0]);
+    float2 wf1 = __bfloat1622float2(wb[1]);
+    float2 wf2 = __bfloat1622float2(wb[2]);
+    float2 wf3 = __bfloat1622float2(wb[3]);
+
+    __shared__ float smem[T_TILE][8];
+    #pragma unroll
+    for (int t = 0; t < T_TILE; ++t) {
+        int tok = tok0 + t;
+        float acc = 0.0f;
+        if (tok < n_tokens) {
+            const float4* xp = reinterpret_cast<const float4*>(x + (int64_t)tok * 2048 + tid * 8);
+            float4 x0 = xp[0];
+            float4 x1 = xp[1];
+            acc = wf0.x * x0.x + wf0.y * x0.y;
+            acc = fmaf(wf1.x, x0.z, acc);
+            acc = fmaf(wf1.y, x0.w, acc);
+            acc = fmaf(wf2.x, x1.x, acc);
+            acc = fmaf(wf2.y, x1.y, acc);
+            acc = fmaf(wf3.x, x1.z, acc);
+            acc = fmaf(wf3.y, x1.w, acc);
+        }
+        float ws = warp_reduce_sum(acc);
+        if (lane == 0) smem[t][wid] = ws;
+    }
+    __syncthreads();
+
+    if (wid == 0 && lane < T_TILE) {
+        int tok = tok0 + lane;
+        if (tok < n_tokens) {
+            float s = smem[lane][0] + smem[lane][1] + smem[lane][2] + smem[lane][3]
+                    + smem[lane][4] + smem[lane][5] + smem[lane][6] + smem[lane][7];
+            y[(int64_t)tok * n_rows + row] = s * scale;
+        }
+    }
+}
+
+// 2x-preissued zero-loop Cooperative 4-warp-per-row BF16 GEMV for k_cols == 2048 (moe.router [256, 2048], idx_q/k!)
+template <int T_TILE>
+__global__ void gemv_bf16_coop4_k2048_u2_kernel(
+    const uint16_t* __restrict__ w_bf16,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    float scale,
+    int n_rows,
+    int n_tokens)
+{
+    int row = blockIdx.x;
+    int tok0 = blockIdx.y * T_TILE;
+    if (row >= n_rows) return;
+    int lane = threadIdx.x; // 0..31
+    int wid  = threadIdx.y; // 0..3
+    int tid  = wid * 32 + lane; // 0..127 -> 2x pre-issued uint4 = 2048 bf16!
+
+    const uint4* wr4 = reinterpret_cast<const uint4*>(
+        reinterpret_cast<const __nv_bfloat16*>(w_bf16) + (int64_t)row * 2048);
+    uint4 wa = wr4[tid];
+    uint4 wb = wr4[tid + 128];
+    const __nv_bfloat162* wba = reinterpret_cast<const __nv_bfloat162*>(&wa);
+    const __nv_bfloat162* wbb = reinterpret_cast<const __nv_bfloat162*>(&wb);
+    float2 a0 = __bfloat1622float2(wba[0]);
+    float2 a1 = __bfloat1622float2(wba[1]);
+    float2 a2 = __bfloat1622float2(wba[2]);
+    float2 a3 = __bfloat1622float2(wba[3]);
+    float2 b0 = __bfloat1622float2(wbb[0]);
+    float2 b1 = __bfloat1622float2(wbb[1]);
+    float2 b2 = __bfloat1622float2(wbb[2]);
+    float2 b3 = __bfloat1622float2(wbb[3]);
+
+    __shared__ float smem[T_TILE][4];
+    #pragma unroll
+    for (int t = 0; t < T_TILE; ++t) {
+        int tok = tok0 + t;
+        float acc = 0.0f;
+        if (tok < n_tokens) {
+            const float4* xpa = reinterpret_cast<const float4*>(x + (int64_t)tok * 2048 + tid * 8);
+            const float4* xpb = reinterpret_cast<const float4*>(x + (int64_t)tok * 2048 + 1024 + tid * 8);
+            float4 xa0 = xpa[0], xa1 = xpa[1];
+            float4 xb0 = xpb[0], xb1 = xpb[1];
+            acc = a0.x * xa0.x + a0.y * xa0.y;
+            acc = fmaf(a1.x, xa0.z, acc);
+            acc = fmaf(a1.y, xa0.w, acc);
+            acc = fmaf(a2.x, xa1.x, acc);
+            acc = fmaf(a2.y, xa1.y, acc);
+            acc = fmaf(a3.x, xa1.z, acc);
+            acc = fmaf(a3.y, xa1.w, acc);
+            acc = fmaf(b0.x, xb0.x, acc);
+            acc = fmaf(b0.y, xb0.y, acc);
+            acc = fmaf(b1.x, xb0.z, acc);
+            acc = fmaf(b1.y, xb0.w, acc);
+            acc = fmaf(b2.x, xb1.x, acc);
+            acc = fmaf(b2.y, xb1.y, acc);
+            acc = fmaf(b3.x, xb1.z, acc);
+            acc = fmaf(b3.y, xb1.w, acc);
+        }
+        float ws = warp_reduce_sum(acc);
+        if (lane == 0) smem[t][wid] = ws;
+    }
+    __syncthreads();
+
+    if (wid == 0 && lane < T_TILE) {
+        int tok = tok0 + lane;
+        if (tok < n_tokens) {
+            float s = smem[lane][0] + smem[lane][1] + smem[lane][2] + smem[lane][3];
+            y[(int64_t)tok * n_rows + row] = s * scale;
+        }
+    }
+}
+
 // Cooperative 4-warp-per-row BF16 GEMV for small-row matrices (n_rows <= 512, k_cols % 1024 == 0)
 // Saturates ALL 128 SMs of RTX 4090! (e.g. hc_down_inject [260, 8192] -> 260 blocks * 4 warps!)
 template <int T_TILE>
@@ -269,13 +400,27 @@ extern "C" void q4_gemv_bf16(
 {
     cudaStream_t s = (cudaStream_t)stream;
     dim3 block(32, 4);
-    if (n_rows <= 512 && k_cols >= 1024 && (k_cols % 1024 == 0)) {
+    if (n_rows <= 64 && k_cols == 2048) {
+        dim3 b8(32, 8);
+        if (n_tokens == 1) {
+            gemv_bf16_coop8_k2048_kernel<1><<<dim3(n_rows, 1), b8, 0, s>>>(w_bf16, x, y, scale, n_rows, n_tokens);
+        } else if (n_tokens <= 4) {
+            gemv_bf16_coop8_k2048_kernel<4><<<dim3(n_rows, 1), b8, 0, s>>>(w_bf16, x, y, scale, n_rows, n_tokens);
+        } else {
+            gemv_bf16_coop8_k2048_kernel<8><<<dim3(n_rows, (n_tokens + 7) / 8), b8, 0, s>>>(w_bf16, x, y, scale, n_rows, n_tokens);
+        }
+    } else if (n_tokens == 1 && n_rows <= 512 && k_cols == 2048) {
+        gemv_bf16_coop4_k2048_u2_kernel<1><<<dim3(n_rows, 1), block, 0, s>>>(w_bf16, x, y, scale, n_rows, n_tokens);
+    } else if (n_rows <= 512 && k_cols >= 1024 && (k_cols % 1024 == 0)) {
         if (n_tokens == 1) {
             dim3 grid(n_rows, 1);
             gemv_bf16_coop4_kernel<1><<<grid, block, 0, s>>>(w_bf16, x, y, scale, n_rows, k_cols, n_tokens);
-        } else {
-            dim3 grid(n_rows, (n_tokens + 3) / 4);
+        } else if (n_tokens <= 4) {
+            dim3 grid(n_rows, 1);
             gemv_bf16_coop4_kernel<4><<<grid, block, 0, s>>>(w_bf16, x, y, scale, n_rows, k_cols, n_tokens);
+        } else {
+            dim3 grid(n_rows, (n_tokens + 7) / 8);
+            gemv_bf16_coop4_kernel<8><<<grid, block, 0, s>>>(w_bf16, x, y, scale, n_rows, k_cols, n_tokens);
         }
     } else if (k_cols % 256 == 0) {
         if (n_tokens == 1) {
@@ -398,6 +543,18 @@ extern "C" void q4_gemv_f32(
     }
 }
 
+__global__ void f32_to_bf16_v4_kernel(const float4* __restrict__ src4, uint2* __restrict__ dst2, int64_t n4) {
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    float4 v = src4[i];
+    __nv_bfloat162 h0 = __floats2bfloat162_rn(v.x, v.y);
+    __nv_bfloat162 h1 = __floats2bfloat162_rn(v.z, v.w);
+    uint2 u;
+    u.x = *reinterpret_cast<const uint32_t*>(&h0);
+    u.y = *reinterpret_cast<const uint32_t*>(&h1);
+    dst2[i] = u;
+}
+
 __global__ void f32_to_bf16_kernel(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, int64_t n) {
     int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = __float2bfloat16(src[i]);
@@ -410,8 +567,15 @@ __global__ void bf16_to_f32_kernel(const __nv_bfloat16* __restrict__ src, float*
 
 extern "C" void q4_f32_to_bf16(const float* src, uint16_t* dst, int64_t n, void* stream) {
     int threads = 256;
-    int blocks = (int)((n + threads - 1) / threads);
-    f32_to_bf16_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(src, (__nv_bfloat16*)dst, n);
+    if ((n & 3) == 0) {
+        int64_t n4 = n >> 2;
+        int blocks = (int)((n4 + threads - 1) / threads);
+        f32_to_bf16_v4_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(
+            reinterpret_cast<const float4*>(src), reinterpret_cast<uint2*>(dst), n4);
+    } else {
+        int blocks = (int)((n + threads - 1) / threads);
+        f32_to_bf16_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(src, (__nv_bfloat16*)dst, n);
+    }
 }
 
 extern "C" void q4_bf16_to_f32(const uint16_t* src, float* dst, int64_t n, void* stream) {
@@ -432,6 +596,32 @@ extern "C" void q4_cublas_destroy(void* handle) {
     if (handle) cublasDestroy((cublasHandle_t)handle);
 }
 
+extern "C" void q4_gemm_bf16_cublas_xbf16(
+    void* cublas_handle,
+    const uint16_t* w_bf16,
+    const uint16_t* x_bf16,
+    float* y_f32,
+    float scale,
+    int n_rows,
+    int k_cols,
+    int n_tokens)
+{
+    cublasHandle_t h = (cublasHandle_t)cublas_handle;
+    float alpha = scale;
+    float beta = 0.0f;
+    cublasGemmEx(
+        h,
+        CUBLAS_OP_T, CUBLAS_OP_N,
+        n_rows, n_tokens, k_cols,
+        &alpha,
+        w_bf16, CUDA_R_16BF, k_cols,
+        x_bf16, CUDA_R_16BF, k_cols,
+        &beta,
+        y_f32, CUDA_R_32F, n_rows,
+        CUBLAS_COMPUTE_32F,
+        CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+}
+
 extern "C" void q4_gemm_bf16_cublas(
     void* cublas_handle,
     const uint16_t* w_bf16,
@@ -445,21 +635,7 @@ extern "C" void q4_gemm_bf16_cublas(
     void* stream)
 {
     q4_f32_to_bf16(x_f32, x_bf16_tmp, (int64_t)n_tokens * k_cols, stream);
-    cublasHandle_t h = (cublasHandle_t)cublas_handle;
-    cublasSetStream(h, (cudaStream_t)stream);
-    float alpha = scale;
-    float beta = 0.0f;
-    cublasGemmEx(
-        h,
-        CUBLAS_OP_T, CUBLAS_OP_N,
-        n_rows, n_tokens, k_cols,
-        &alpha,
-        w_bf16, CUDA_R_16BF, k_cols,
-        x_bf16_tmp, CUDA_R_16BF, k_cols,
-        &beta,
-        y_f32, CUDA_R_32F, n_rows,
-        CUBLAS_COMPUTE_32F,
-        CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    q4_gemm_bf16_cublas_xbf16(cublas_handle, w_bf16, x_bf16_tmp, y_f32, scale, n_rows, k_cols, n_tokens);
 }
 
 __global__ void embed_bf16_kernel(

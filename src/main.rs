@@ -65,6 +65,18 @@ enum Command {
         raw: bool,
         #[arg(long, default_value_t = false)]
         thinking: bool,
+        /// Reasoning effort level: off | low | high | xhigh | max | ultra
+        #[arg(long)]
+        reasoning_effort: Option<String>,
+        /// Override Max/Ultra self-verification passes (0..6)
+        #[arg(long)]
+        thinking_passes: Option<usize>,
+        /// Minimum thinking tokens floor before allowing </think>
+        #[arg(long)]
+        min_thinking_tokens: Option<usize>,
+        /// Maximum thinking tokens before gracefully closing </think>
+        #[arg(long)]
+        max_thinking_tokens: Option<usize>,
         #[arg(short = 'n', long, default_value_t = 256)]
         max_tokens: usize,
         #[arg(long, default_value_t = 0.0)]
@@ -155,6 +167,21 @@ enum Command {
         gpu_experts: Option<usize>,
         #[arg(long, default_value_t = 64)]
         steps: usize,
+    },
+    /// Profile per-stage GPU timings in microseconds (T=1, T=3, T=4, T=64, MTP)
+    Profile {
+        #[arg(short, long)]
+        model: PathBuf,
+        #[arg(long)]
+        mtp: Option<PathBuf>,
+        #[arg(short, long, default_value_t = 1)]
+        gpus: usize,
+        #[arg(long, default_value_t = 65536)]
+        max_seq: usize,
+        #[arg(long, default_value_t = 21.8)]
+        vram_budget: f64,
+        #[arg(long, default_value_t = 5)]
+        iters: usize,
     },
     /// Start OpenAI-compatible HTTP API server (/v1/chat/completions)
     Serve {
@@ -275,7 +302,9 @@ fn main() -> Result<()> {
 
         Command::Generate {
             model, mtp, mtp_draft, gpus, max_seq, vram_budget, gpu_experts, cuda_graphs,
-            prompt, system, raw, thinking, max_tokens, temp, top_k, top_p, presence_penalty, seed,
+            prompt, system, raw, thinking, reasoning_effort, thinking_passes,
+            min_thinking_tokens, max_thinking_tokens, max_tokens, temp, top_k, top_p,
+            presence_penalty, seed,
         } => {
             let opts = EngineOptions {
                 num_gpus: gpus,
@@ -287,14 +316,38 @@ fn main() -> Result<()> {
                 mtp_draft_steps: mtp_draft,
                 mmproj_path: None,
             };
+            let effort = tokenizer::ReasoningEffort::from_effort_and_thinking(
+                reasoning_effort.as_deref(),
+                if reasoning_effort.is_some() { None } else { Some(thinking) },
+            )?;
             let (mut engine, tokenizer) = Qwen4Engine::load(&model, opts)?;
+            let is_cyrillic = prompt.chars().filter(|c| ('\u{0400}'..='\u{04FF}').contains(c)).count() >= 4;
             let formatted = if raw {
                 prompt
             } else {
-                tokenizer.format_chat(system.as_deref(), &prompt, thinking)
+                tokenizer.format_chat_with_effort(system.as_deref(), &prompt, effort)
             };
             let prompt_ids = tokenizer.encode(&formatted, true);
-            eprintln!("[gen] Prompt tokens: {}", prompt_ids.len());
+            let thinking_ctrl = if raw {
+                None
+            } else {
+                Some(engine::ThinkingControl::from_effort(
+                    &tokenizer,
+                    effort,
+                    max_tokens,
+                    is_cyrillic,
+                    false,
+                    thinking_passes,
+                    min_thinking_tokens,
+                    max_thinking_tokens,
+                ))
+            };
+            eprintln!(
+                "[gen] Prompt tokens: {} | effort={} (native={})",
+                prompt_ids.len(),
+                effort.as_str(),
+                effort.native_effort_str(),
+            );
 
             let sp = SamplingParams {
                 temperature: temp,
@@ -305,12 +358,22 @@ fn main() -> Result<()> {
                 seed,
             };
             let mut sampler = Sampler::new(sp);
+            let mm = engine::MultimodalPrompt {
+                prompt_tokens: &prompt_ids,
+                cache_key_tokens: &prompt_ids,
+                mrope_positions: &[],
+                final_rope_delta: 0,
+                image_spans: Vec::new(),
+            };
 
             let mut stdout = std::io::stdout();
-            let stats = engine.generate(
-                &prompt_ids,
+            let stats = engine.generate_multimodal_controlled(
+                &mm,
                 max_tokens,
                 &mut sampler,
+                false,
+                &[],
+                thinking_ctrl.as_ref(),
                 |id| tokenizer.is_stop(id),
                 |tok| {
                     let bytes = tokenizer.decode_token_bytes(tok);
@@ -323,7 +386,7 @@ fn main() -> Result<()> {
             let pp_tps = stats.prompt_tokens as f64 / stats.prefill_s.max(1e-9);
             let tg_tps = n_gen.saturating_sub(1) as f64 / stats.decode_s.max(1e-9);
             eprintln!(
-                "[stats] prefill: {} tok in {:.1}ms ({:.1} tok/s) | decode: {} tok in {:.1}ms ({:.1} tok/s, {:.2} ms/tok)",
+                "[stats] prefill: {} tok in {:.1}ms ({:.1} tok/s) | decode: {} tok in {:.1}ms ({:.1} tok/s, {:.2} ms/tok) | think={} tok (ultra_ext={})",
                 stats.prompt_tokens,
                 stats.prefill_s * 1000.0,
                 pp_tps,
@@ -331,6 +394,8 @@ fn main() -> Result<()> {
                 stats.decode_s * 1000.0,
                 tg_tps,
                 if n_gen > 1 { stats.decode_s * 1000.0 / (n_gen - 1) as f64 } else { 0.0 },
+                stats.thinking_tokens,
+                stats.think_extensions,
             );
             if stats.mtp_drafted > 0 {
                 eprintln!(
@@ -489,6 +554,19 @@ fn main() -> Result<()> {
                 synth_bench::SynthMode::Q8_0
             };
             synth_bench::run_synth_bench(gpus, mode, cuda_graphs, gpu_experts, steps)?;
+        }
+
+        Command::Profile { model, mtp, gpus, max_seq, vram_budget, iters } => {
+            let opts = EngineOptions {
+                num_gpus: gpus,
+                max_seq,
+                vram_budget_gib: vram_budget,
+                mtp_path: mtp,
+                mtp_draft_steps: 2,
+                ..Default::default()
+            };
+            let (mut engine, _tok) = Qwen4Engine::load(&model, opts)?;
+            engine.profile_stages(&[1, 3, 4, 64, 128, 256], iters)?;
         }
 
         Command::Serve {

@@ -30,6 +30,13 @@ void* q4_cuda_graph_end(void* stream);
 int   q4_cuda_graph_launch(void* graph_exec, void* stream);
 void  q4_cuda_graph_destroy(void* graph_exec);
 
+// CUDA Events & Memory Info (for stage profiling & live VRAM check)
+void* q4_cuda_event_create(void);
+void  q4_cuda_event_destroy(void* ev);
+int   q4_cuda_event_record(void* ev, void* stream);
+float q4_cuda_event_elapsed_ms(void* start_ev, void* end_ev);
+int   q4_cuda_mem_info(size_t* free_bytes, size_t* total_bytes);
+
 // cuBLAS handle
 void* q4_cublas_create(void* stream);
 void  q4_cublas_destroy(void* handle);
@@ -102,6 +109,16 @@ void q4_gemv_f32(
     int k_cols,
     int n_tokens,
     void* stream);
+
+void q4_gemm_bf16_cublas_xbf16(
+    void* cublas_handle,
+    const uint16_t* w_bf16,
+    const uint16_t* x_bf16,
+    float* y_f32,
+    float scale,
+    int n_rows,
+    int k_cols,
+    int n_tokens);
 
 void q4_gemm_bf16_cublas(
     void* cublas_handle,
@@ -233,6 +250,17 @@ void q4_hc_pre_gated_mean(
     int n_tokens,
     void* stream);
 
+void q4_hc_pre_gated_mean_q8(
+    const float* xn,
+    const float* gate,
+    float* mixed,
+    int8_t* out_qs,
+    float* out_ds,
+    int n_embd,
+    int hc,
+    int n_tokens,
+    void* stream);
+
 void q4_hc_combine(
     float* res_hc,
     const float* block_out,
@@ -240,6 +268,20 @@ void q4_hc_combine(
     int n_embd,
     int hc,
     int n_tokens,
+    void* stream);
+
+void q4_hc_combine_and_rms_norm(
+    float* res_hc,
+    const float* block_out,
+    const float* inject,
+    const float* gamma,
+    float* xn,
+    int8_t* xn_qs,
+    float* xn_ds,
+    int n_embd,
+    int hc,
+    int n_tokens,
+    float eps,
     void* stream);
 
 void q4_silu_inplace(float* x, int64_t n, void* stream);
@@ -250,6 +292,16 @@ void q4_hc_split_silu_inject(
     float* inject,
     int hc_lr,
     int hc,
+    int n_tokens,
+    void* stream);
+
+void q4_hc_split_silu_inject_strided(
+    const float* lo_inject,
+    float* lo_silu,
+    float* inject,
+    int hc_lr,
+    int hc,
+    int in_stride,
     int n_tokens,
     void* stream);
 
@@ -379,6 +431,27 @@ void q4_gqa_attention_and_gate(
     const int32_t* top_pool_ids,
     const int32_t* pos_dev,
     float* attn_out,
+    float* split_scratch,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    int compress_ratio,
+    int top_k_budget,
+    int n_tokens,
+    void* stream);
+
+void q4_gqa_attention_and_gate_q8(
+    const float* q,
+    const float* gate,
+    const int8_t* k_cache_q8,
+    const int8_t* v_cache_q8,
+    const uint16_t* k_scales_f16,
+    const uint16_t* v_scales_f16,
+    const int32_t* top_pool_ids,
+    const int32_t* pos_dev,
+    float* attn_out,
+    int8_t* out_qs,
+    float* out_ds,
     float* split_scratch,
     int n_heads,
     int n_kv_heads,
@@ -521,6 +594,14 @@ void q4_mtp_concat_norm(
     float eps,
     void* stream);
 
+void q4_mtp_chain_step_advance(
+    const int32_t* argmax_idx,
+    int32_t* draft_out,
+    int32_t* tok_ids_dev,
+    int32_t* mtp_pos_dev,
+    int step_idx,
+    void* stream);
+
 // 2-stage 128-block GPU argmax (tmp_vals[128], tmp_idxs[128] preallocated scratch)
 void q4_argmax_f32(
     const float* logits,
@@ -654,6 +735,91 @@ void q4_moe_down_weighted_sum_nvfp4(
     int hidden,
     int inter_local,
     int top_k,
+    int n_tokens,
+    void* stream);
+
+void q4_dequant_nvfp4_to_bf16(
+    const uint8_t* w_qs,
+    const uint8_t* w_scales,
+    float tensor_scale,
+    uint16_t* dst_bf16,
+    int64_t n_rows,
+    int64_t k_cols,
+    void* stream);
+
+void q4_swiglu_inplace(float* gate_io, const float* up_in, int64_t n, void* stream);
+void q4_scale_rows_inplace(float* mat, const float* row_scales, int n_tokens, int hidden, void* stream);
+
+void q4_moe_group_tokens_by_expert(
+    const int32_t* topk_ids,
+    const float* topk_weights,
+    int32_t* exp_offsets,
+    int32_t* sorted_tok_slot,
+    float* sorted_weights,
+    int32_t* worklist,
+    int gpu_expert_limit,
+    int n_experts,
+    int top_k,
+    int n_tokens,
+    int include_shared,
+    void* stream);
+
+void q4_moe_gate_up_swiglu_nvfp4_grouped(
+    const uint8_t* gate_qs,
+    const uint8_t* gate_scales,
+    const float* gate_tscales,
+    const uint8_t* up_qs,
+    const uint8_t* up_scales,
+    const float* up_tscales,
+    const uint8_t* sh_gate_qs,
+    const uint8_t* sh_gate_scales,
+    float sh_gate_ts,
+    const uint8_t* sh_up_qs,
+    const uint8_t* sh_up_scales,
+    float sh_up_ts,
+    const int8_t* x_qs,
+    const float* x_ds,
+    const int32_t* worklist,
+    const int32_t* sorted_tok_slot,
+    int8_t* inter_qs,
+    float* inter_ds,
+    int gpu_expert_limit,
+    int hidden,
+    int inter_local,
+    int top_k,
+    int n_tokens,
+    void* stream);
+
+void q4_shexp_down_nvfp4_q8_grouped(
+    const uint8_t* sh_down_qs,
+    const uint8_t* sh_down_scales,
+    float sh_down_ts,
+    const float* shexp_gate_scalar,
+    const int8_t* inter_qs,
+    const float* inter_ds,
+    float* moe_out,
+    int hidden,
+    int inter_local,
+    int top_k,
+    int n_slots,
+    int n_tokens,
+    void* stream);
+
+void q4_moe_down_nvfp4_grouped_add(
+    const uint8_t* down_qs,
+    const uint8_t* down_scales,
+    const float* down_tscales,
+    const int8_t* inter_qs,
+    const float* inter_ds,
+    const int32_t* worklist,
+    const int32_t* sorted_tok_slot,
+    const float* sorted_weights,
+    float* moe_out,
+    int gpu_expert_limit,
+    int hidden,
+    int inter_local,
+    int top_k,
+    int n_slots,
     int n_tokens,
     void* stream);
 

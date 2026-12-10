@@ -14,6 +14,65 @@ DEFAULT_MTP_DRAFT=2
 CUDA_DEV_PREFIX=""
 
 case "$PROFILE" in
+  unbound_nvfp4_1gpu|unbound_1gpu|unbound|coder|coder_1gpu)
+    MODEL="$MODELS_DIR/unbound-v1.2-q8/Qwen4-35B-A3B-Unbound-v1.2.nvfp4"
+    MTP=""
+    MMPROJ="$MODELS_DIR/unbound-v1.2-q8/mmproj-BF16.gguf"
+    DEFAULT_GPUS=1
+    DEFAULT_MAX_SEQ=393216
+    DEFAULT_MTP_DRAFT=2
+    CUDA_DEV_PREFIX="CUDA_VISIBLE_DEVICES=0"
+    ;;
+  unbound_nvfp4_2gpu|unbound_2gpu|coder_2gpu)
+    MODEL="$MODELS_DIR/unbound-v1.2-q8/Qwen4-35B-A3B-Unbound-v1.2.nvfp4"
+    MTP=""
+    MMPROJ="$MODELS_DIR/unbound-v1.2-q8/mmproj-BF16.gguf"
+    DEFAULT_GPUS=2
+    DEFAULT_MAX_SEQ=262144
+    DEFAULT_MTP_DRAFT=3
+    ;;
+  unbound_q8_2gpu|coder_q8_2gpu)
+    MODEL="$MODELS_DIR/unbound-v1.2-q8/Qwen4-35B-A3B-Unbound-Q8_0-00001-of-00002.gguf"
+    MTP=""
+    MMPROJ="$MODELS_DIR/unbound-v1.2-q8/mmproj-BF16.gguf"
+    DEFAULT_GPUS=2
+    DEFAULT_MAX_SEQ=262144
+    DEFAULT_MTP_DRAFT=2
+    ;;
+  unbound_q8_1gpu|coder_q8_1gpu)
+    MODEL="$MODELS_DIR/unbound-v1.2-q8/Qwen4-35B-A3B-Unbound-Q8_0-00001-of-00002.gguf"
+    MTP=""
+    MMPROJ="$MODELS_DIR/unbound-v1.2-q8/mmproj-BF16.gguf"
+    DEFAULT_GPUS=1
+    DEFAULT_MAX_SEQ=32768
+    DEFAULT_MTP_DRAFT=0
+    CUDA_DEV_PREFIX="CUDA_VISIBLE_DEVICES=0"
+    ;;
+  sc117_nvfp4_1gpu|sc117_1gpu|sc117)
+    MODEL="$MODELS_DIR/sc117-ud-q8-k-xl/Qwen4-35B-A3B-SC117.nvfp4"
+    MTP="$MODELS_DIR/sc117-ud-q8-k-xl/mtp-1207-from-BF16.nvfp4"
+    MMPROJ="$MODELS_DIR/sc117-ud-q8-k-xl/mmproj-BF16.gguf"
+    DEFAULT_GPUS=1
+    DEFAULT_MAX_SEQ=262144
+    DEFAULT_MTP_DRAFT=2
+    CUDA_DEV_PREFIX="CUDA_VISIBLE_DEVICES=0"
+    ;;
+  sc117_nvfp4_2gpu|sc117_2gpu)
+    MODEL="$MODELS_DIR/sc117-ud-q8-k-xl/Qwen4-35B-A3B-SC117.nvfp4"
+    MTP="$MODELS_DIR/sc117-ud-q8-k-xl/mtp-1207-from-BF16.nvfp4"
+    MMPROJ="$MODELS_DIR/sc117-ud-q8-k-xl/mmproj-BF16.gguf"
+    DEFAULT_GPUS=2
+    DEFAULT_MAX_SEQ=262144
+    DEFAULT_MTP_DRAFT=3
+    ;;
+  sc117_ud_q8_2gpu|sc117_q8_2gpu)
+    MODEL="$MODELS_DIR/sc117-ud-q8-k-xl/Qwen4-35B-A3B-abliterated-UD-Q8_K_XL-00001-of-00002.gguf"
+    MTP=""
+    MMPROJ="$MODELS_DIR/sc117-ud-q8-k-xl/mmproj-BF16.gguf"
+    DEFAULT_GPUS=2
+    DEFAULT_MAX_SEQ=262144
+    DEFAULT_MTP_DRAFT=2
+    ;;
   ud_iq4_xs_1gpu|iq4_1gpu|1gpu|q4_1gpu)
     MODEL="$MODELS_DIR/qwen4-35b-a3b-ud-iq4-xs/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
     MTP=""
@@ -67,7 +126,7 @@ case "$PROFILE" in
     DEFAULT_MTP_DRAFT=3
     ;;
   *)
-    echo "Unknown QWEN4_PROFILE='$PROFILE' (use ud_iq4_xs_1gpu, ud_iq4_xs_q8mtp_1gpu, nvfp4_1gpu, ud_q4_k_xl_1gpu, ud_q4_k_xl, or nvfp4_uncensored)" >&2
+    echo "Unknown QWEN4_PROFILE='$PROFILE' (use unbound_nvfp4_1gpu, unbound_nvfp4_2gpu, unbound_q8_2gpu, unbound_q8_1gpu, sc117_nvfp4_1gpu, sc117_nvfp4_2gpu, sc117_ud_q8_2gpu, ud_iq4_xs_1gpu, ud_iq4_xs_q8mtp_1gpu, nvfp4_1gpu, ud_q4_k_xl_1gpu, ud_q4_k_xl, or nvfp4_uncensored)" >&2
     exit 1
     ;;
 esac

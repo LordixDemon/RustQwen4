@@ -5,8 +5,10 @@
 
 # Runtime logs, PIDs & local model directories/weights
 server.log
+server.log.err
 server.pid
 *.log
+*.log.err
 *.pid
 /models
 models/

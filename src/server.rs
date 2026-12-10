@@ -1,6 +1,6 @@
-use crate::engine::{MultimodalPrompt, PrefixCacheSummary, Qwen4Engine};
+use crate::engine::{MultimodalPrompt, PrefixCacheSummary, Qwen4Engine, ThinkingControl};
 use crate::sampler::{Sampler, SamplingParams};
-use crate::tokenizer::Qwen4Tokenizer;
+use crate::tokenizer::{Qwen4Tokenizer, ReasoningEffort};
 use crate::vision::{
     decode_image_url, EncodedImage, IMAGE_PAD_TOKEN, VISION_END_TOKEN, VISION_START_TOKEN,
 };
@@ -70,6 +70,21 @@ struct ChatMessage {
     role: String,
     #[serde(default)]
     content: Option<ChatContent>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    tool_call_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ReasoningConfig {
+    #[serde(default)]
+    effort: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -77,8 +92,10 @@ struct ChatRequest {
     #[serde(default)]
     model: Option<String>,
     messages: Vec<ChatMessage>,
-    #[serde(default = "default_max_tokens")]
-    max_tokens: usize,
+    #[serde(default)]
+    max_tokens: Option<usize>,
+    #[serde(default)]
+    max_completion_tokens: Option<usize>,
     #[serde(default)]
     temperature: Option<f32>,
     #[serde(default)]
@@ -90,11 +107,23 @@ struct ChatRequest {
     #[serde(default)]
     thinking: Option<bool>,
     #[serde(default)]
+    enable_thinking: Option<bool>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    reasoning: Option<ReasoningConfig>,
+    #[serde(default)]
+    thinking_passes: Option<usize>,
+    #[serde(default)]
+    min_thinking_tokens: Option<usize>,
+    #[serde(default)]
+    max_thinking_tokens: Option<usize>,
+    #[serde(default)]
+    preserve_thinking: Option<bool>,
+    #[serde(default)]
+    tools: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
     stream: Option<bool>,
-}
-
-fn default_max_tokens() -> usize {
-    1024
 }
 
 #[derive(Serialize)]
@@ -120,6 +149,8 @@ struct AssistantMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_content: Option<String>,
     content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_calls: Option<Vec<serde_json::Value>>,
 }
 
 #[derive(Serialize, Clone)]
@@ -149,6 +180,9 @@ struct Timings {
     mtp_accept_pct: f64,
     vision_encode_ms: f64,
     vision_tokens: usize,
+    reasoning_effort: String,
+    thinking_tokens: usize,
+    think_extensions: usize,
 }
 
 #[derive(Serialize, Clone, Default)]
@@ -199,6 +233,7 @@ struct EngineInfo {
     gpu_expert_limit: usize,
     vision_enabled: bool,
     vision_label: String,
+    reasoning_efforts: Vec<&'static str>,
 }
 
 #[derive(Serialize, Clone)]
@@ -306,6 +341,338 @@ pub fn split_thinking(text: &str) -> (Option<String>, String) {
     }
 }
 
+/// Render OpenAI `tools` JSON array in Qwen4's exact `<tools>...</tools>` schema.
+pub(crate) fn render_qwen4_tools(tools: &[serde_json::Value]) -> String {
+    let mut out = String::from(
+        "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+    );
+    for tool in tools {
+        if tool.get("type").and_then(|v| v.as_str()) == Some("function") && tool.get("function").is_some() {
+            if let Ok(s) = serde_json::to_string(tool) {
+                out.push_str(&s);
+                out.push('\n');
+            }
+        } else if let Some(func) = tool.get("function") {
+            let wrapped = serde_json::json!({ "type": "function", "function": func });
+            if let Ok(s) = serde_json::to_string(&wrapped) {
+                out.push_str(&s);
+                out.push('\n');
+            }
+        } else {
+            let wrapped = serde_json::json!({ "type": "function", "function": tool });
+            if let Ok(s) = serde_json::to_string(&wrapped) {
+                out.push_str(&s);
+                out.push('\n');
+            }
+        }
+    }
+    out.push_str("</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>");
+    out
+}
+
+fn render_qwen4_tool_calls(tool_calls: &[serde_json::Value]) -> String {
+    let mut out = String::new();
+    for tc in tool_calls {
+        let func = tc.get("function").unwrap_or(tc);
+        let name = func.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        out.push_str("<tool_call>\n<function=");
+        out.push_str(name);
+        out.push_str(">\n");
+        let args_val = func.get("arguments");
+        let parsed_map: Option<serde_json::Map<String, serde_json::Value>> = match args_val {
+            Some(serde_json::Value::Object(m)) => Some(m.clone()),
+            Some(serde_json::Value::String(s)) => serde_json::from_str(s).ok(),
+            _ => None,
+        };
+        if let Some(map) = parsed_map {
+            for (k, v) in map {
+                out.push_str("<parameter=");
+                out.push_str(&k);
+                out.push_str(">\n");
+                match v {
+                    serde_json::Value::String(sv) => out.push_str(&sv),
+                    other => out.push_str(&other.to_string()),
+                }
+                out.push_str("\n</parameter>\n");
+            }
+        }
+        out.push_str("</function>\n</tool_call>");
+    }
+    out
+}
+
+/// Extract Qwen4 `<tool_call><function=...>...</function></tool_call>` blocks into OpenAI `tool_calls`.
+pub(crate) fn extract_qwen4_tool_calls(content: &str) -> (String, Option<Vec<serde_json::Value>>) {
+    if !content.contains("<tool_call>") {
+        return (content.to_string(), None);
+    }
+    let mut calls = Vec::new();
+    let mut clean = String::new();
+    let mut rest = content;
+    let mut idx = 0usize;
+    while let Some(start) = rest.find("<tool_call>") {
+        clean.push_str(&rest[..start]);
+        let after_start = &rest[start + "<tool_call>".len()..];
+        let Some(end) = after_start.find("</tool_call>") else {
+            clean.push_str(&rest[start..]);
+            rest = "";
+            break;
+        };
+        let block = after_start[..end].trim();
+        if let Some(fn_pos) = block.find("<function=") {
+            let after_fn = &block[fn_pos + "<function=".len()..];
+            if let Some(gt) = after_fn.find('>') {
+                let fn_name = after_fn[..gt].trim();
+                let fn_body_all = &after_fn[gt + 1..];
+                let fn_body = fn_body_all
+                    .find("</function>")
+                    .map(|p| &fn_body_all[..p])
+                    .unwrap_or(fn_body_all);
+                let mut args = serde_json::Map::new();
+                let mut p_rest = fn_body;
+                while let Some(p_start) = p_rest.find("<parameter=") {
+                    let after_p = &p_rest[p_start + "<parameter=".len()..];
+                    let Some(p_gt) = after_p.find('>') else { break; };
+                    let p_name = after_p[..p_gt].trim().to_string();
+                    let val_all = &after_p[p_gt + 1..];
+                    let Some(p_end) = val_all.find("</parameter>") else { break; };
+                    let raw_val = val_all[..p_end]
+                        .strip_prefix('\n')
+                        .unwrap_or(&val_all[..p_end]);
+                    let raw_val = raw_val.strip_suffix('\n').unwrap_or(raw_val);
+                    let json_val = serde_json::from_str::<serde_json::Value>(raw_val)
+                        .unwrap_or_else(|_| serde_json::Value::String(raw_val.to_string()));
+                    args.insert(p_name, json_val);
+                    p_rest = &val_all[p_end + "</parameter>".len()..];
+                }
+                idx += 1;
+                let args_str = serde_json::Value::Object(args).to_string();
+                calls.push(serde_json::json!({
+                    "id": format!("call_qwen4_{}", idx),
+                    "type": "function",
+                    "function": {
+                        "name": fn_name,
+                        "arguments": args_str
+                    }
+                }));
+            }
+        }
+        rest = &after_start[end + "</tool_call>".len()..];
+    }
+    clean.push_str(rest);
+    if calls.is_empty() {
+        (content.to_string(), None)
+    } else {
+        (clean.trim().to_string(), Some(calls))
+    }
+}
+
+/// Streaming OpenAI SSE event emitted by `SseStreamSplitter`.
+#[derive(Debug, PartialEq)]
+pub(crate) enum SseDelta {
+    Reasoning(String),
+    Content(String),
+    ToolCall {
+        index: usize,
+        id: String,
+        name: String,
+        arguments: String,
+    },
+}
+
+/// Tag-safe streaming splitter that routes `<think>...</think>` to OpenAI `delta.reasoning_content`,
+/// normal prose to `delta.content`, and `<tool_call>...</tool_call>` to OpenAI `delta.tool_calls`.
+pub(crate) struct SseStreamSplitter {
+    in_thinking: bool,
+    parse_tools: bool,
+    in_tool_call: bool,
+    buf: String,
+    tool_buf: String,
+    next_tool_index: usize,
+    pub(crate) emitted_tool_calls: bool,
+}
+
+impl SseStreamSplitter {
+    pub(crate) fn new(start_in_thinking: bool, parse_tools: bool) -> Self {
+        Self {
+            in_thinking: start_in_thinking,
+            parse_tools,
+            in_tool_call: false,
+            buf: String::new(),
+            tool_buf: String::new(),
+            next_tool_index: 0,
+            emitted_tool_calls: false,
+        }
+    }
+
+    /// Length of the longest suffix of `s` that is a proper non-empty prefix of `tag`.
+    fn partial_tag_suffix_len(s: &str, tag: &str) -> usize {
+        let max_len = s.len().min(tag.len().saturating_sub(1));
+        for len in (1..=max_len).rev() {
+            if s.is_char_boundary(s.len() - len) && s.ends_with(&tag[..len]) {
+                return len;
+            }
+        }
+        0
+    }
+
+    pub(crate) fn push(&mut self, piece: &str) -> Vec<SseDelta> {
+        let mut out = Vec::new();
+        if piece.is_empty() {
+            return out;
+        }
+        if self.in_tool_call {
+            self.tool_buf.push_str(piece);
+        } else {
+            self.buf.push_str(piece);
+        }
+        self.drain(&mut out, false);
+        out
+    }
+
+    pub(crate) fn finish(&mut self) -> Vec<SseDelta> {
+        let mut out = Vec::new();
+        self.drain(&mut out, true);
+        out
+    }
+
+    fn drain(&mut self, out: &mut Vec<SseDelta>, eof: bool) {
+        loop {
+            if self.in_thinking {
+                const END_TAG: &str = "</think>";
+                if let Some(pos) = self.buf.find(END_TAG) {
+                    if pos > 0 {
+                        out.push(SseDelta::Reasoning(self.buf[..pos].to_string()));
+                    }
+                    self.buf.drain(..pos + END_TAG.len());
+                    self.in_thinking = false;
+                    // Trim a single leading newline right after `</think>` for crisp answer output
+                    if self.buf.starts_with('\n') {
+                        self.buf.remove(0);
+                    }
+                    continue;
+                }
+                if eof {
+                    if !self.buf.is_empty() {
+                        out.push(SseDelta::Reasoning(std::mem::take(&mut self.buf)));
+                    }
+                    break;
+                }
+                let hold = Self::partial_tag_suffix_len(&self.buf, END_TAG);
+                let emit_len = self.buf.len() - hold;
+                if emit_len > 0 {
+                    out.push(SseDelta::Reasoning(self.buf[..emit_len].to_string()));
+                    self.buf.drain(..emit_len);
+                }
+                break;
+            } else if self.in_tool_call {
+                const TC_END: &str = "</tool_call>";
+                if let Some(pos) = self.tool_buf.find(TC_END) {
+                    let block_end = pos + TC_END.len();
+                    let block = self.tool_buf[..block_end].to_string();
+                    let rest = self.tool_buf[block_end..].to_string();
+                    self.tool_buf.clear();
+                    self.in_tool_call = false;
+
+                    let (leftover, parsed_calls) = extract_qwen4_tool_calls(&block);
+                    if let Some(calls) = parsed_calls {
+                        for tc in calls {
+                            let idx = self.next_tool_index;
+                            self.next_tool_index += 1;
+                            self.emitted_tool_calls = true;
+                            let name = tc["function"]["name"].as_str().unwrap_or("").to_string();
+                            let arguments = tc["function"]["arguments"].as_str().unwrap_or("{}").to_string();
+                            out.push(SseDelta::ToolCall {
+                                index: idx,
+                                id: format!("call_qwen4_{}", idx + 1),
+                                name,
+                                arguments,
+                            });
+                        }
+                    } else if !leftover.is_empty() {
+                        out.push(SseDelta::Content(leftover));
+                    }
+                    if !rest.is_empty() {
+                        self.buf.push_str(&rest);
+                    }
+                    continue;
+                }
+                if eof && !self.tool_buf.is_empty() {
+                    out.push(SseDelta::Content(std::mem::take(&mut self.tool_buf)));
+                }
+                break;
+            } else {
+                if !self.parse_tools {
+                    if !self.buf.is_empty() {
+                        out.push(SseDelta::Content(std::mem::take(&mut self.buf)));
+                    }
+                    break;
+                }
+                const TC_START: &str = "<tool_call>";
+                if let Some(pos) = self.buf.find(TC_START) {
+                    if pos > 0 {
+                        out.push(SseDelta::Content(self.buf[..pos].to_string()));
+                    }
+                    self.tool_buf.push_str(&self.buf[pos..]);
+                    self.buf.clear();
+                    self.in_tool_call = true;
+                    continue;
+                }
+                if eof {
+                    if !self.buf.is_empty() {
+                        out.push(SseDelta::Content(std::mem::take(&mut self.buf)));
+                    }
+                    break;
+                }
+                let hold = Self::partial_tag_suffix_len(&self.buf, TC_START);
+                let emit_len = self.buf.len() - hold;
+                if emit_len > 0 {
+                    out.push(SseDelta::Content(self.buf[..emit_len].to_string()));
+                    self.buf.drain(..emit_len);
+                }
+                break;
+            }
+        }
+    }
+}
+
+fn messages_have_cyrillic(messages: &[ChatMessage]) -> bool {
+    let mut cyr = 0usize;
+    let mut lat = 0usize;
+    for m in messages.iter().rev() {
+        if m.role != "user" {
+            continue;
+        }
+        let scan = |s: &str, cyr: &mut usize, lat: &mut usize| {
+            for ch in s.chars() {
+                if ('\u{0400}'..='\u{04FF}').contains(&ch) {
+                    *cyr += 1;
+                } else if ch.is_ascii_alphabetic() {
+                    *lat += 1;
+                }
+            }
+        };
+        match &m.content {
+            Some(ChatContent::Text(s)) => scan(s, &mut cyr, &mut lat),
+            Some(ChatContent::Parts(parts)) => {
+                for p in parts {
+                    match p {
+                        ContentPartItem::Str(s) => scan(s, &mut cyr, &mut lat),
+                        ContentPartItem::Obj(o) => {
+                            if let Some(t) = &o.text {
+                                scan(t, &mut cyr, &mut lat);
+                            }
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+        break;
+    }
+    cyr >= 4 && cyr * 3 >= lat
+}
+
 fn make_header(name: &str, value: &str) -> Option<Header> {
     Header::from_bytes(name.as_bytes(), value.as_bytes()).ok()
 }
@@ -357,6 +724,23 @@ fn detect_network_info(bind_addr: &str) -> NetworkInfo {
             }
         }
     }
+    // Cross-platform fallback (Windows / macOS / minimal Linux without `ip`):
+    // UDP connect performs a local routing-table lookup without sending any packet.
+    if ips.is_empty() {
+        for probe in ["1.1.1.1:80", "8.8.8.8:80", "192.168.1.1:80"] {
+            if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+                if sock.connect(probe).is_ok() {
+                    if let Ok(addr) = sock.local_addr() {
+                        let ip = addr.ip();
+                        if ip.is_ipv4() && !ip.is_loopback() && !ip.is_unspecified() {
+                            ips.push(ip.to_string());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
     ips.sort_by(|a, b| b.cmp(a));
     let primary_ip = ips.first().cloned().unwrap_or_else(|| "127.0.0.1".to_string());
     let secondary_ip = ips
@@ -372,13 +756,20 @@ fn detect_network_info(bind_addr: &str) -> NetworkInfo {
 
 fn query_gpus_cached(shared: &SharedState) -> Vec<GpuTelemetry> {
     let is_busy = shared.busy.load(Ordering::Acquire);
+    let skip_while_busy = shared.engine_info.num_gpus > 1;
     if let Ok(mut guard) = shared.gpu_cache.lock() {
-        // NEVER invoke nvidia-smi while CUDA Graphs + BAR1 P2P spinlocks are actively generating!
-        if is_busy && !guard.1.is_empty() {
+        // NEVER invoke nvidia-smi while 2-GPU CUDA Graphs + BAR1 P2P spinlocks are actively generating!
+        // On single-GPU setups there is no P2P spinlock, so refresh every 1s for real-time load telemetry.
+        if is_busy && skip_while_busy && !guard.1.is_empty() {
             return guard.1.clone();
         }
+        let ttl = if is_busy {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_secs(2)
+        };
         if let Some(ts) = guard.0 {
-            if ts.elapsed() < Duration::from_secs(4) {
+            if ts.elapsed() < ttl {
                 return guard.1.clone();
             }
         }
@@ -932,9 +1323,12 @@ fn extract_checkpoint_hints(tokenizer: &Qwen4Tokenizer, prompt_ids: &[i32]) -> V
             }
         }
     }
-    let mut hints = Vec::with_capacity(4);
-    if let Some(&first) = all_bounds.first() {
-        hints.push(first);
+    let mut hints = Vec::with_capacity(5);
+    // Cache both the Qwen4 effort/tools system turn AND user system prompt
+    for &b in all_bounds.iter().take(2) {
+        if !hints.contains(&b) {
+            hints.push(b);
+        }
     }
     // Keep the last 2 message boundaries (e.g. previous assistant end + latest user end)
     let tail_start = all_bounds.len().saturating_sub(2);
@@ -1021,7 +1415,9 @@ fn build_multimodal_prompt(
     engine: &mut Qwen4Engine,
     tokenizer: &Qwen4Tokenizer,
     messages: &[ChatMessage],
-    thinking: bool,
+    effort: ReasoningEffort,
+    tools: Option<&[serde_json::Value]>,
+    preserve_thinking: bool,
 ) -> Result<BuiltPrompt> {
     let mut prompt_tokens: Vec<i32> = Vec::new();
     let mut cache_key_tokens: Vec<i32> = Vec::new();
@@ -1033,7 +1429,30 @@ fn build_multimodal_prompt(
     let mut vision_tokens = 0usize;
     let mut image_count = 0usize;
 
-    for m in messages {
+    // Exact Qwen4 native first system turn: `Reasoning effort is set to <off|low|high|xhigh>.` + optional tools
+    pending_text.push_str("<|im_start|>system\nReasoning effort is set to ");
+    pending_text.push_str(effort.native_effort_str());
+    pending_text.push('.');
+    if let Some(tlist) = tools {
+        if !tlist.is_empty() {
+            pending_text.push_str("\n\n");
+            pending_text.push_str(&render_qwen4_tools(tlist));
+        }
+    }
+    pending_text.push_str("<|im_end|>\n");
+
+    let last_user_idx = if !preserve_thinking {
+        messages
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, m)| m.role == "user")
+            .map(|(i, _)| i)
+    } else {
+        None
+    };
+
+    for (msg_idx, m) in messages.iter().enumerate() {
         let role = if m.role == "developer" {
             "system"
         } else {
@@ -1043,10 +1462,33 @@ fn build_multimodal_prompt(
         pending_text.push_str(role);
         pending_text.push('\n');
 
+        if role == "assistant" {
+            let keep_r = match last_user_idx {
+                Some(lu) => msg_idx >= lu,
+                None => true,
+            };
+            let reasoning = if keep_r {
+                m.reasoning_content
+                    .as_deref()
+                    .or(m.reasoning.as_deref())
+                    .map(str::trim)
+                    .unwrap_or("")
+            } else {
+                ""
+            };
+            pending_text.push_str("<think>");
+            pending_text.push_str(reasoning);
+            pending_text.push_str("</think>");
+        }
+
         match &m.content {
             None => {}
             Some(ChatContent::Text(s)) => {
-                pending_text.push_str(s);
+                if role == "assistant" {
+                    pending_text.push_str(s.trim());
+                } else {
+                    pending_text.push_str(s);
+                }
             }
             Some(ChatContent::Parts(parts)) => {
                 for item in parts {
@@ -1125,11 +1567,21 @@ fn build_multimodal_prompt(
                 }
             }
         }
+        if role == "assistant" {
+            if let Some(tcs) = &m.tool_calls {
+                if !tcs.is_empty() {
+                    pending_text.push_str(&render_qwen4_tool_calls(tcs));
+                }
+            }
+        }
+        if role == "tool" {
+            pending_text.push('\n');
+        }
         pending_text.push_str("<|im_end|>\n");
     }
 
     pending_text.push_str("<|im_start|>assistant\n<think>");
-    if !thinking {
+    if !effort.is_thinking() {
         pending_text.push_str("</think>");
     }
     flush_text_segment(
@@ -1164,8 +1616,66 @@ fn process_job(
     shared.busy.store(true, Ordering::SeqCst);
     let _busy_guard = BusyGuard(&shared.busy);
 
-    let thinking = job.req.thinking.unwrap_or(true);
-    let built = match build_multimodal_prompt(engine, tokenizer, &job.req.messages, thinking) {
+    let effort_str = job
+        .req
+        .reasoning_effort
+        .as_deref()
+        .or_else(|| job.req.reasoning.as_ref().and_then(|r| r.effort.as_deref()));
+    let thinking_flag = job.req.thinking.or(job.req.enable_thinking);
+    let model_hint_effort = if effort_str.is_none() && thinking_flag.is_none() {
+        job.req.model.as_deref().and_then(|m| {
+            let low = m.to_ascii_lowercase();
+            if low.contains("ultra") {
+                Some("ultra")
+            } else if low.ends_with("-max") || low.ends_with("_max") {
+                Some("max")
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    let effort = match ReasoningEffort::from_effort_and_thinking(
+        effort_str.or(model_hint_effort),
+        thinking_flag,
+    ) {
+        Ok(e) => e,
+        Err(e) => {
+            let err_str = e.to_string();
+            match job.reply {
+                JobReply::Json(tx) => {
+                    let _ = tx.send(Err(err_str));
+                }
+                JobReply::Stream(tx) => {
+                    let err_chunk = serde_json::json!({ "error": err_str });
+                    let _ = tx.send(format!("data: {}\n\n", err_chunk).into_bytes());
+                    let _ = tx.send(b"data: [DONE]\n\n".to_vec());
+                }
+            }
+            return;
+        }
+    };
+    let thinking = effort.is_thinking();
+    let requested_max_tokens = job
+        .req
+        .max_completion_tokens
+        .or(job.req.max_tokens)
+        .unwrap_or_else(|| effort.default_max_tokens());
+    // Follow Qwen4's native template by default: keep interleaved thinking within the active turn
+    // (preserving 99%+ prefix cache hits across tool calls), while stripping prior completed turns' <think>.
+    let preserve_thinking = job.req.preserve_thinking.unwrap_or(false);
+    let is_cyrillic = messages_have_cyrillic(&job.req.messages);
+    let has_tools = job.req.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
+
+    let built = match build_multimodal_prompt(
+        engine,
+        tokenizer,
+        &job.req.messages,
+        effort,
+        job.req.tools.as_deref(),
+        preserve_thinking,
+    ) {
         Ok(b) => b,
         Err(e) => {
             let err_str = e.to_string();
@@ -1182,6 +1692,38 @@ fn process_job(
             return;
         }
     };
+
+    // Enforce explicit context window bounds before touching KV cache!
+    let max_seq = engine.opts.max_seq;
+    if built.prompt_tokens.len() + 4 >= max_seq {
+        let err_str = format!(
+            "context_length_exceeded: prompt has {} tokens, which exceeds server max_seq={} (need at least 4 tokens of headroom)",
+            built.prompt_tokens.len(),
+            max_seq
+        );
+        match job.reply {
+            JobReply::Json(tx) => {
+                let _ = tx.send(Err(err_str));
+            }
+            JobReply::Stream(tx) => {
+                let err_chunk = serde_json::json!({ "error": { "message": err_str, "type": "invalid_request_error", "code": "context_length_exceeded" } });
+                let _ = tx.send(format!("data: {}\n\n", err_chunk).into_bytes());
+                let _ = tx.send(b"data: [DONE]\n\n".to_vec());
+            }
+        }
+        return;
+    }
+    let max_tokens = requested_max_tokens.min(max_seq.saturating_sub(built.prompt_tokens.len() + 4));
+    let thinking_ctrl = ThinkingControl::from_effort(
+        tokenizer,
+        effort,
+        max_tokens,
+        is_cyrillic,
+        has_tools,
+        job.req.thinking_passes,
+        job.req.min_thinking_tokens,
+        job.req.max_thinking_tokens,
+    );
 
     let has_images = !built.encoded_images.is_empty();
     let mm_prompt = MultimodalPrompt {
@@ -1229,23 +1771,30 @@ fn process_job(
 
     match job.reply {
         JobReply::Json(tx) => {
-            let res = engine.generate_multimodal(
+            let res = engine.generate_multimodal_controlled(
                 &mm_prompt,
-                job.req.max_tokens,
+                max_tokens,
                 &mut sampler,
                 true,
                 &checkpoint_hints,
+                Some(&thinking_ctrl),
                 |t| tokenizer.is_stop(t),
                 |_| {},
             );
             match res {
                 Ok(stats) => {
                     let full_text = tokenizer.decode(&stats.generated_tokens);
-                    let (reasoning, content) = if thinking {
+                    let (reasoning, raw_content) = if thinking {
                         split_thinking(&full_text)
                     } else {
                         (None, full_text)
                     };
+                    let (content, tool_calls) = if has_tools {
+                        extract_qwen4_tool_calls(&raw_content)
+                    } else {
+                        (raw_content, None)
+                    };
+                    let finish_reason = if tool_calls.is_some() { "tool_calls" } else { "stop" };
                     let n_gen = stats.generated_tokens.len();
                     let prefill_tps = if stats.prefill_s > 0.0 {
                         stats.evaluated_prompt_tokens as f64 / stats.prefill_s
@@ -1277,8 +1826,9 @@ fn process_job(
                     }
                     update_cache_status(shared, engine.cache_summary(), stats.cached_tokens, stats.prompt_tokens);
                     eprintln!(
-                        "[req] {} | prompt={} (cached={} {:.1}%, eval={}, imgs={} vis={}tok/{:.1}ms) in {:.1}ms | gen={} decode={:.1} tok/s (MTP {:.1}%)",
-                        job.id, stats.prompt_tokens, stats.cached_tokens, cache_hit_pct,
+                        "[req] {} | effort={} (think={} ext={}) | prompt={} (cached={} {:.1}%, eval={}, imgs={} vis={}tok/{:.1}ms) in {:.1}ms | gen={} decode={:.1} tok/s (MTP {:.1}%)",
+                        job.id, effort.as_str(), stats.thinking_tokens, stats.think_extensions,
+                        stats.prompt_tokens, stats.cached_tokens, cache_hit_pct,
                         stats.evaluated_prompt_tokens, built.image_count, built.vision_tokens, built.vision_encode_ms,
                         stats.prefill_s * 1000.0,
                         n_gen, decode_tps, mtp_accept_pct
@@ -1294,8 +1844,9 @@ fn process_job(
                                 role: "assistant",
                                 reasoning_content: reasoning,
                                 content,
+                                tool_calls,
                             },
-                            finish_reason: "stop",
+                            finish_reason,
                         }],
                         usage: Usage {
                             prompt_tokens: stats.prompt_tokens,
@@ -1318,6 +1869,9 @@ fn process_job(
                             mtp_accept_pct,
                             vision_encode_ms: built.vision_encode_ms,
                             vision_tokens: built.vision_tokens,
+                            reasoning_effort: effort.as_str().to_string(),
+                            thinking_tokens: stats.thinking_tokens,
+                            think_extensions: stats.think_extensions,
                         },
                     };
                     let _ = tx.send(Ok(resp));
@@ -1331,15 +1885,56 @@ fn process_job(
             let aborted = Arc::new(AtomicBool::new(false));
             let aborted_stop = Arc::clone(&aborted);
             let mut pending = Vec::<u8>::new();
+            let mut splitter = SseStreamSplitter::new(thinking, has_tools);
             let job_id = job.id.clone();
             let model_name = resp_model.clone();
 
-            let res = engine.generate_multimodal(
+            let emit_deltas = |deltas: Vec<SseDelta>,
+                               tx: &mpsc::Sender<Vec<u8>>,
+                               aborted: &AtomicBool,
+                               job_id: &str,
+                               model_name: &str| {
+                for d in deltas {
+                    let delta_json = match d {
+                        SseDelta::Reasoning(r) => serde_json::json!({ "reasoning_content": r }),
+                        SseDelta::Content(c) => serde_json::json!({ "content": c }),
+                        SseDelta::ToolCall { index, id, name, arguments } => serde_json::json!({
+                            "tool_calls": [{
+                                "index": index,
+                                "id": id,
+                                "type": "function",
+                                "function": {
+                                    "name": name,
+                                    "arguments": arguments
+                                }
+                            }]
+                        }),
+                    };
+                    let chunk = serde_json::json!({
+                        "id": job_id,
+                        "object": "chat.completion.chunk",
+                        "model": model_name,
+                        "choices": [{
+                            "index": 0,
+                            "delta": delta_json,
+                            "finish_reason": serde_json::Value::Null
+                        }]
+                    });
+                    let line = format!("data: {}\n\n", chunk);
+                    if tx.send(line.into_bytes()).is_err() {
+                        aborted.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
+            };
+
+            let res = engine.generate_multimodal_controlled(
                 &mm_prompt,
-                job.req.max_tokens,
+                max_tokens,
                 &mut sampler,
                 true,
                 &checkpoint_hints,
+                Some(&thinking_ctrl),
                 |t| aborted_stop.load(Ordering::Relaxed) || tokenizer.is_stop(t),
                 |tok| {
                     if aborted.load(Ordering::Relaxed) {
@@ -1347,38 +1942,22 @@ fn process_job(
                     }
                     pending.extend_from_slice(&tokenizer.decode_token_bytes(tok));
                     if let Some(delta_str) = drain_valid_utf8(&mut pending) {
-                        let chunk = serde_json::json!({
-                            "id": job_id,
-                            "object": "chat.completion.chunk",
-                            "model": model_name,
-                            "choices": [{
-                                "index": 0,
-                                "delta": { "content": delta_str },
-                                "finish_reason": serde_json::Value::Null
-                            }]
-                        });
-                        let line = format!("data: {}\n\n", chunk);
-                        if tx.send(line.into_bytes()).is_err() {
-                            aborted.store(true, Ordering::Relaxed);
-                        }
+                        let deltas = splitter.push(&delta_str);
+                        emit_deltas(deltas, &tx, &aborted, &job_id, &model_name);
                     }
                 },
             );
 
-            if !pending.is_empty() && !aborted.load(Ordering::Relaxed) {
-                let tail = String::from_utf8_lossy(&pending).into_owned();
-                let chunk = serde_json::json!({
-                    "id": job.id,
-                    "object": "chat.completion.chunk",
-                    "model": resp_model,
-                    "choices": [{
-                        "index": 0,
-                        "delta": { "content": tail },
-                        "finish_reason": serde_json::Value::Null
-                    }]
-                });
-                let _ = tx.send(format!("data: {}\n\n", chunk).into_bytes());
+            if !aborted.load(Ordering::Relaxed) {
+                if !pending.is_empty() {
+                    let tail = String::from_utf8_lossy(&pending).into_owned();
+                    let deltas = splitter.push(&tail);
+                    emit_deltas(deltas, &tx, &aborted, &job_id, &model_name);
+                }
+                let final_deltas = splitter.finish();
+                emit_deltas(final_deltas, &tx, &aborted, &job_id, &model_name);
             }
+            let stream_finish_reason = if splitter.emitted_tool_calls { "tool_calls" } else { "stop" };
 
             match res {
                 Ok(stats) => {
@@ -1413,8 +1992,9 @@ fn process_job(
                     }
                     update_cache_status(shared, engine.cache_summary(), stats.cached_tokens, stats.prompt_tokens);
                     eprintln!(
-                        "[req-sse] {} | prompt={} (cached={} {:.1}%, eval={}, imgs={} vis={}tok/{:.1}ms) in {:.1}ms | gen={} decode={:.1} tok/s (MTP {:.1}%)",
-                        job.id, stats.prompt_tokens, stats.cached_tokens, cache_hit_pct,
+                        "[req-sse] {} | effort={} (think={} ext={}) | prompt={} (cached={} {:.1}%, eval={}, imgs={} vis={}tok/{:.1}ms) in {:.1}ms | gen={} decode={:.1} tok/s (MTP {:.1}%)",
+                        job.id, effort.as_str(), stats.thinking_tokens, stats.think_extensions,
+                        stats.prompt_tokens, stats.cached_tokens, cache_hit_pct,
                         stats.evaluated_prompt_tokens, built.image_count, built.vision_tokens, built.vision_encode_ms,
                         stats.prefill_s * 1000.0,
                         n_gen, decode_tps, mtp_accept_pct
@@ -1427,7 +2007,7 @@ fn process_job(
                         "choices": [{
                             "index": 0,
                             "delta": {},
-                            "finish_reason": "stop"
+                            "finish_reason": stream_finish_reason
                         }],
                         "usage": Usage {
                             prompt_tokens: stats.prompt_tokens,
@@ -1450,6 +2030,9 @@ fn process_job(
                             mtp_accept_pct,
                             vision_encode_ms: built.vision_encode_ms,
                             vision_tokens: built.vision_tokens,
+                            reasoning_effort: effort.as_str().to_string(),
+                            thinking_tokens: stats.thinking_tokens,
+                            think_extensions: stats.think_extensions,
                         }
                     });
                     let _ = tx.send(format!("data: {}\n\n", final_chunk).into_bytes());
@@ -1675,6 +2258,7 @@ pub fn run_server(
             gpu_expert_limit: engine.gpu_expert_limit,
             vision_enabled,
             vision_label,
+            reasoning_efforts: vec!["off", "low", "high", "xhigh", "max", "ultra"],
         },
         network_info: net_info.clone(),
         stats: Mutex::new(RuntimeStats::default()),

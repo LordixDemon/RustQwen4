@@ -3,6 +3,7 @@ use crate::gguf::{GgmlType, GgufModelFiles};
 use anyhow::{Result, bail};
 use half::f16;
 use memmap2::Mmap;
+use rayon::prelude::*;
 use std::sync::Arc;
 
 /// RAM/mmap-backed Per-Layer Embedding (PLE) n-gram lookup table.
@@ -40,6 +41,7 @@ impl PleTable {
         // Pre-warm PLE shard in host DDR5 page cache asynchronously to prevent cold-token NVMe page faults
         let warm_mmap = Arc::clone(&ple_mmap);
         std::thread::spawn(move || {
+            #[cfg(unix)]
             let _ = warm_mmap.advise_range(memmap2::Advice::WillNeed, ple_off, ple_len);
             let end = (ple_off + ple_len).min(warm_mmap.len());
             let mut acc: u64 = 0;
@@ -80,7 +82,7 @@ impl PleTable {
         let hist_len = history.len();
         let base_ptr = &self.mmap[self.data_offset..];
 
-        for i in 0..n_tokens {
+        let gather_one = |i: usize, tok_out: &mut [f32]| -> Result<()> {
             let mut ctx = [0i64; 8];
             ctx[0] = new_tokens[i] as i64;
             let mut cut = false;
@@ -103,7 +105,6 @@ impl PleTable {
                 ctx[s] = if cut { self.eos_token_id as i64 } else { t as i64 };
             }
 
-            let tok_out = &mut out[i * d_tot..(i + 1) * d_tot];
             for n in 2..=self.ngram_size {
                 let mut mixed = (ctx[0] as u64).wrapping_mul(self.multipliers[0]);
                 for j in 1..n {
@@ -118,6 +119,19 @@ impl PleTable {
                     let src = &base_ptr[row * self.row_bytes..(row + 1) * self.row_bytes];
                     self.decode_row(src, dst)?;
                 }
+            }
+            Ok(())
+        };
+
+        if n_tokens >= 16 {
+            out[..n_tokens * d_tot]
+                .par_chunks_mut(d_tot)
+                .enumerate()
+                .try_for_each(|(i, tok_out)| gather_one(i, tok_out))?;
+        } else {
+            for i in 0..n_tokens {
+                let tok_out = &mut out[i * d_tot..(i + 1) * d_tot];
+                gather_one(i, tok_out)?;
             }
         }
         Ok(())

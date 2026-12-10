@@ -113,6 +113,31 @@ extern "C" int q4_cuda_graph_launch(void* graph_exec, void* stream) {
     return (int)cudaGraphLaunch((cudaGraphExec_t)graph_exec, (cudaStream_t)stream);
 }
 
+extern "C" void* q4_cuda_event_create(void) {
+    cudaEvent_t ev = nullptr;
+    if (cudaEventCreate(&ev) != cudaSuccess) return nullptr;
+    return (void*)ev;
+}
+
+extern "C" void q4_cuda_event_destroy(void* ev) {
+    if (ev) cudaEventDestroy((cudaEvent_t)ev);
+}
+
+extern "C" int q4_cuda_event_record(void* ev, void* stream) {
+    return (int)cudaEventRecord((cudaEvent_t)ev, (cudaStream_t)stream);
+}
+
+extern "C" float q4_cuda_event_elapsed_ms(void* start_ev, void* end_ev) {
+    float ms = 0.0f;
+    cudaEventSynchronize((cudaEvent_t)end_ev);
+    if (cudaEventElapsedTime(&ms, (cudaEvent_t)start_ev, (cudaEvent_t)end_ev) != cudaSuccess) return -1.0f;
+    return ms;
+}
+
+extern "C" int q4_cuda_mem_info(size_t* free_bytes, size_t* total_bytes) {
+    return (int)cudaMemGetInfo(free_bytes, total_bytes);
+}
+
 extern "C" void q4_cuda_graph_destroy(void* graph_exec) {
     if (graph_exec) cudaGraphExecDestroy((cudaGraphExec_t)graph_exec);
 }

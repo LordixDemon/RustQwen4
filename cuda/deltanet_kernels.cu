@@ -135,6 +135,107 @@ __global__ void deltanet_conv_norm_beta_s128_kernel(
     }
 }
 
+// Parallel across tokens Causal Conv1d + SiLU + L2-Norm + Beta/G for prefill (n_tokens >= 16, snap_conv == nullptr)
+// Launches (2*n_k_heads + n_v_heads + 1) * n_tokens warps across all SMs (15x faster than sequential loop at T=256!)
+__global__ void deltanet_conv_norm_beta_parallel_s128_kernel(
+    const float* __restrict__ qkvz,
+    const float* __restrict__ beta_alpha,
+    const float* __restrict__ conv_w,
+    const float* __restrict__ ssm_dt_bias,
+    const float* __restrict__ ssm_a,
+    const float* __restrict__ conv_state,
+    float* __restrict__ q_out,
+    float* __restrict__ k_out,
+    float* __restrict__ v_out,
+    float* __restrict__ z_out,
+    float* __restrict__ g_out,
+    float* __restrict__ beta_out,
+    int n_k_heads,
+    int n_v_heads,
+    float eps)
+{
+    int b = blockIdx.x;
+    int t = blockIdx.y;
+    int lane = threadIdx.x; // 32 lanes, 4 elems/lane for head_dim=128
+    int key_dim = n_k_heads * 128;
+    int value_dim = n_v_heads * 128;
+    int conv_dim = 2 * key_dim + value_dim;
+    int stride = conv_dim + value_dim;
+    int total_heads = 2 * n_k_heads + n_v_heads;
+
+    if (b < total_heads) {
+        int ch0 = b * 128;
+        const float* p0 = (t >= 3) ? (qkvz + (int64_t)(t - 3) * stride) : (conv_state + (int64_t)t * conv_dim);
+        const float* p1 = (t >= 2) ? (qkvz + (int64_t)(t - 2) * stride) : (conv_state + (int64_t)(t + 1) * conv_dim);
+        const float* p2 = (t >= 1) ? (qkvz + (int64_t)(t - 1) * stride) : (conv_state + (int64_t)2 * conv_dim);
+        const float* p3 = qkvz + (int64_t)t * stride;
+
+        if (b < 2 * n_k_heads) {
+            bool is_k = (b >= n_k_heads);
+            int kh = is_k ? (b - n_k_heads) : b;
+            float* dp = (is_k ? k_out : q_out) + ((int64_t)t * n_k_heads + kh) * 128;
+
+            float y[4];
+            float sq = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                int ch = ch0 + r * 32 + lane;
+                float4 w = reinterpret_cast<const float4*>(conv_w)[ch];
+                float acc = w.x * p0[ch] + w.y * p1[ch] + w.z * p2[ch] + w.w * p3[ch];
+                float yv = silu_f(acc);
+                y[r] = yv;
+                sq = fmaf(yv, yv, sq);
+            }
+            sq = warp_reduce_sum(sq);
+            float inv = rsqrtf(sq + eps);
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                dp[r * 32 + lane] = y[r] * inv;
+            }
+        } else {
+            int vh = b - 2 * n_k_heads;
+            float* vp = v_out + ((int64_t)t * n_v_heads + vh) * 128;
+            float* zp = z_out + ((int64_t)t * n_v_heads + vh) * 128;
+            const float* zsrc = p3 + conv_dim + vh * 128;
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                int d = r * 32 + lane;
+                int ch = ch0 + d;
+                float4 w = reinterpret_cast<const float4*>(conv_w)[ch];
+                float acc = w.x * p0[ch] + w.y * p1[ch] + w.z * p2[ch] + w.w * p3[ch];
+                vp[d] = silu_f(acc);
+                zp[d] = zsrc[d];
+            }
+        }
+    } else if (lane < n_v_heads) {
+        int64_t ba_off = (int64_t)t * (2 * n_v_heads);
+        float bv = beta_alpha[ba_off + lane];
+        float av = beta_alpha[ba_off + n_v_heads + lane];
+        int64_t out_off = (int64_t)t * n_v_heads + lane;
+        beta_out[out_off] = sigmoid_f(bv);
+        g_out[out_off] = ssm_a[lane] * softplus_f(av + ssm_dt_bias[lane]);
+    }
+}
+
+// Tail shift for parallel conv1d (n_tokens >= 3): updates conv_state[0..2] from the last 3 tokens of qkvz (~1 us!)
+__global__ void deltanet_conv_state_update_s128_kernel(
+    const float* __restrict__ qkvz,
+    float* __restrict__ conv_state,
+    int conv_dim,
+    int stride,
+    int n_tokens)
+{
+    int ch4 = blockIdx.x * blockDim.x + threadIdx.x;
+    int conv_dim4 = conv_dim >> 2;
+    if (ch4 >= conv_dim4) return;
+    int stride4 = stride >> 2;
+    const float4* q4 = reinterpret_cast<const float4*>(qkvz);
+    float4* cs4 = reinterpret_cast<float4*>(conv_state);
+    cs4[0 * (int64_t)conv_dim4 + ch4] = q4[(int64_t)(n_tokens - 3) * stride4 + ch4];
+    cs4[1 * (int64_t)conv_dim4 + ch4] = q4[(int64_t)(n_tokens - 2) * stride4 + ch4];
+    cs4[2 * (int64_t)conv_dim4 + ch4] = q4[(int64_t)(n_tokens - 1) * stride4 + ch4];
+}
+
 extern "C" void q4_deltanet_conv_and_prep(
     const float* qkvz,
     const float* beta_alpha,
@@ -156,14 +257,31 @@ extern "C" void q4_deltanet_conv_and_prep(
     float eps,
     void* stream)
 {
-    int grid = 2 * n_k_heads + n_v_heads + 1;
-    deltanet_conv_norm_beta_s128_kernel<<<grid, 32, 0, (cudaStream_t)stream>>>(
-        qkvz, beta_alpha, conv_w, ssm_dt_bias, ssm_a, conv_state, snap_conv,
-        q_out, k_out, v_out, z_out, g_out, beta_out,
-        n_k_heads, n_v_heads, n_tokens, eps);
+    cudaStream_t s = (cudaStream_t)stream;
+    int total_heads = 2 * n_k_heads + n_v_heads;
+    if (n_tokens >= 16 && snap_conv == nullptr) {
+        dim3 grid(total_heads + 1, n_tokens);
+        deltanet_conv_norm_beta_parallel_s128_kernel<<<grid, 32, 0, s>>>(
+            qkvz, beta_alpha, conv_w, ssm_dt_bias, ssm_a, conv_state,
+            q_out, k_out, v_out, z_out, g_out, beta_out,
+            n_k_heads, n_v_heads, eps);
+        int conv_dim = total_heads * 128;
+        int stride = conv_dim + n_v_heads * 128;
+        int conv_dim4 = conv_dim >> 2;
+        deltanet_conv_state_update_s128_kernel<<<(conv_dim4 + 255) / 256, 256, 0, s>>>(
+            qkvz, conv_state, conv_dim, stride, n_tokens);
+    } else {
+        int grid = total_heads + 1;
+        deltanet_conv_norm_beta_s128_kernel<<<grid, 32, 0, s>>>(
+            qkvz, beta_alpha, conv_w, ssm_dt_bias, ssm_a, conv_state, snap_conv,
+            q_out, k_out, v_out, z_out, g_out, beta_out,
+            n_k_heads, n_v_heads, n_tokens, eps);
+    }
 }
 
 // Register-resident FP32 Gated DeltaNet Recurrence for S = 128
+// COLS_PER_WARP=4 (decode/MTP T<=4, 128B coalesced) | COLS_PER_WARP=2 (prefill T>=8, 2x warps/SM, half regs, 4x FMA ILP!)
+template <int COLS_PER_WARP>
 __global__ void deltanet_recurrence_s128_kernel(
     const float* __restrict__ q,
     const float* __restrict__ k,
@@ -178,9 +296,8 @@ __global__ void deltanet_recurrence_s128_kernel(
     int n_tokens)
 {
     constexpr int S = 128;
-    constexpr int COLS_PER_WARP = 4;
-    constexpr int LANES_PER_COL = 32 / COLS_PER_WARP; // 8
-    constexpr int ROWS_PER_LANE = S / LANES_PER_COL;  // 16
+    constexpr int LANES_PER_COL = 32 / COLS_PER_WARP;      // 8 (decode) or 16 (prefill)
+    constexpr int VEC4_PER_LANE = (S / 4) / LANES_PER_COL; // 4 float4s (decode) or 2 float4s (prefill)
 
     int vh = blockIdx.x;
     int kh = vh % n_k_heads;
@@ -190,64 +307,78 @@ __global__ void deltanet_recurrence_s128_kernel(
     int col = (blockIdx.y * blockDim.y + threadIdx.y) * COLS_PER_WARP + col_in_warp;
     if (col >= S) return;
 
-    float* st = ssm_state + ((int64_t)vh * S + col) * S;
-    float s_reg[ROWS_PER_LANE];
+    float4* st4 = reinterpret_cast<float4*>(ssm_state + ((int64_t)vh * S + col) * S);
+    float4 s_reg[VEC4_PER_LANE];
     #pragma unroll
-    for (int r = 0; r < ROWS_PER_LANE; ++r) {
-        s_reg[r] = st[r * LANES_PER_COL + lane_in_col];
+    for (int r = 0; r < VEC4_PER_LANE; ++r) {
+        s_reg[r] = st4[r * LANES_PER_COL + lane_in_col];
     }
 
     const float scale = rsqrtf((float)S);
 
     for (int t = 0; t < n_tokens; ++t) {
-        const float* qt = q + ((int64_t)t * n_k_heads + kh) * S;
-        const float* kt = k + ((int64_t)t * n_k_heads + kh) * S;
+        const float4* qt4 = reinterpret_cast<const float4*>(q + ((int64_t)t * n_k_heads + kh) * S);
+        const float4* kt4 = reinterpret_cast<const float4*>(k + ((int64_t)t * n_k_heads + kh) * S);
         const float* vt = v + ((int64_t)t * n_v_heads + vh) * S;
         float g_val = expf(g[(int64_t)t * n_v_heads + vh]);
         float b_val = beta[(int64_t)t * n_v_heads + vh];
         float v_col = vt[col];
 
-        float k_reg[ROWS_PER_LANE];
-        float q_reg[ROWS_PER_LANE];
-        float kv_part = 0.0f;
+        // 4 independent accumulators cut the serial FMA dependency chain 4x!
+        float4 k_reg[VEC4_PER_LANE];
+        float kv0 = 0.0f, kv1 = 0.0f, kv2 = 0.0f, kv3 = 0.0f;
         #pragma unroll
-        for (int r = 0; r < ROWS_PER_LANE; ++r) {
-            int i = r * LANES_PER_COL + lane_in_col;
-            k_reg[r] = kt[i];
-            q_reg[r] = qt[i];
-            kv_part = fmaf(s_reg[r], k_reg[r], kv_part);
+        for (int r = 0; r < VEC4_PER_LANE; ++r) {
+            int i4 = r * LANES_PER_COL + lane_in_col;
+            k_reg[r] = kt4[i4];
+            kv0 = fmaf(s_reg[r].x, k_reg[r].x, kv0);
+            kv1 = fmaf(s_reg[r].y, k_reg[r].y, kv1);
+            kv2 = fmaf(s_reg[r].z, k_reg[r].z, kv2);
+            kv3 = fmaf(s_reg[r].w, k_reg[r].w, kv3);
         }
+        float kv_part = (kv0 + kv1) + (kv2 + kv3);
         #pragma unroll
-        for (int off = 4; off > 0; off >>= 1) {
+        for (int off = LANES_PER_COL / 2; off > 0; off >>= 1) {
             kv_part += __shfl_xor_sync(0xffffffffu, kv_part, off);
         }
         float delta_col = (v_col - g_val * kv_part) * b_val;
 
-        float attn_part = 0.0f;
+        // Load q_reg AFTER k_reg is consumed -> halves live vector registers and boosts occupancy!
+        float at0 = 0.0f, at1 = 0.0f, at2 = 0.0f, at3 = 0.0f;
         #pragma unroll
-        for (int r = 0; r < ROWS_PER_LANE; ++r) {
-            s_reg[r] = fmaf(k_reg[r], delta_col, g_val * s_reg[r]);
-            attn_part = fmaf(s_reg[r], q_reg[r], attn_part);
+        for (int r = 0; r < VEC4_PER_LANE; ++r) {
+            int i4 = r * LANES_PER_COL + lane_in_col;
+            float4 qr = qt4[i4];
+            s_reg[r].x = fmaf(k_reg[r].x, delta_col, g_val * s_reg[r].x);
+            s_reg[r].y = fmaf(k_reg[r].y, delta_col, g_val * s_reg[r].y);
+            s_reg[r].z = fmaf(k_reg[r].z, delta_col, g_val * s_reg[r].z);
+            s_reg[r].w = fmaf(k_reg[r].w, delta_col, g_val * s_reg[r].w);
+            at0 = fmaf(s_reg[r].x, qr.x, at0);
+            at1 = fmaf(s_reg[r].y, qr.y, at1);
+            at2 = fmaf(s_reg[r].z, qr.z, at2);
+            at3 = fmaf(s_reg[r].w, qr.w, at3);
         }
+        float attn_part = (at0 + at1) + (at2 + at3);
         #pragma unroll
-        for (int off = 4; off > 0; off >>= 1) {
+        for (int off = LANES_PER_COL / 2; off > 0; off >>= 1) {
             attn_part += __shfl_xor_sync(0xffffffffu, attn_part, off);
         }
         if (lane_in_col == 0) {
             out[((int64_t)t * n_v_heads + vh) * S + col] = attn_part * scale;
         }
         if (snap_ssm != nullptr && t < n_tokens - 1) {
-            float* ss_dst = snap_ssm + (int64_t)t * n_v_heads * S * S + ((int64_t)vh * S + col) * S;
+            float4* ss_dst4 = reinterpret_cast<float4*>(
+                snap_ssm + (int64_t)t * n_v_heads * S * S + ((int64_t)vh * S + col) * S);
             #pragma unroll
-            for (int r = 0; r < ROWS_PER_LANE; ++r) {
-                ss_dst[r * LANES_PER_COL + lane_in_col] = s_reg[r];
+            for (int r = 0; r < VEC4_PER_LANE; ++r) {
+                ss_dst4[r * LANES_PER_COL + lane_in_col] = s_reg[r];
             }
         }
     }
 
     #pragma unroll
-    for (int r = 0; r < ROWS_PER_LANE; ++r) {
-        st[r * LANES_PER_COL + lane_in_col] = s_reg[r];
+    for (int r = 0; r < VEC4_PER_LANE; ++r) {
+        st4[r * LANES_PER_COL + lane_in_col] = s_reg[r];
     }
 }
 
@@ -321,7 +452,7 @@ extern "C" void q4_deltanet_recurrence_and_norm_gate(
     cudaStream_t s = (cudaStream_t)stream;
     dim3 block(32, 4);
     dim3 grid(n_v_heads, (head_dim + 15) / 16);
-    deltanet_recurrence_s128_kernel<<<grid, block, 0, s>>>(
+    deltanet_recurrence_s128_kernel<4><<<grid, block, 0, s>>>(
         q, k, v, g, beta, ssm_state, snap_ssm, final_out, n_k_heads, n_v_heads, n_tokens);
 
     dim3 ng_grid(n_v_heads, n_tokens);

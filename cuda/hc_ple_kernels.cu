@@ -110,14 +110,17 @@ __global__ void hc_down_split_silu_q8_0_coop4_kernel(
     }
     __syncthreads();
 
-    if (wid == 0 && lane < T_TILE) {
-        int tok = tok0 + lane;
-        if (tok < n_tokens) {
-            float v = (smem[lane][0] + smem[lane][1] + smem[lane][2] + smem[lane][3]) * scale;
-            if (row < hc_lr) {
-                lo_silu_out[(int64_t)tok * hc_lr + row] = silu_f(v);
-            } else if (inject_out != nullptr) {
-                inject_out[(int64_t)tok * hc + (row - hc_lr)] = v;
+    if (wid == 0) {
+        #pragma unroll
+        for (int t = lane; t < T_TILE; t += 32) {
+            int tok = tok0 + t;
+            if (tok < n_tokens) {
+                float v = (smem[t][0] + smem[t][1] + smem[t][2] + smem[t][3]) * scale;
+                if (row < hc_lr) {
+                    lo_silu_out[(int64_t)tok * hc_lr + row] = silu_f(v);
+                } else if (inject_out != nullptr) {
+                    inject_out[(int64_t)tok * hc + (row - hc_lr)] = v;
+                }
             }
         }
     }
@@ -142,14 +145,22 @@ extern "C" void q4_hc_down_split_silu_q8_0(
     if (n_tokens == 1) {
         hc_down_split_silu_q8_0_coop4_kernel<1><<<dim3(n_rows, 1), block, 0, s>>>(
             w_qs, w_ds, xn_qs, xn_ds, lo_silu_out, inject_out, scale, hc_lr, hc, n_tokens);
+    } else if (n_tokens <= 4) {
+        hc_down_split_silu_q8_0_coop4_kernel<4><<<dim3(n_rows, 1), block, 0, s>>>(
+            w_qs, w_ds, xn_qs, xn_ds, lo_silu_out, inject_out, scale, hc_lr, hc, n_tokens);
+    } else if (n_tokens <= 16) {
+        hc_down_split_silu_q8_0_coop4_kernel<8><<<dim3(n_rows, (n_tokens + 7) / 8), block, 0, s>>>(
+            w_qs, w_ds, xn_qs, xn_ds, lo_silu_out, inject_out, scale, hc_lr, hc, n_tokens);
+    } else if (n_tokens <= 64) {
+        hc_down_split_silu_q8_0_coop4_kernel<16><<<dim3(n_rows, (n_tokens + 15) / 16), block, 0, s>>>(
+            w_qs, w_ds, xn_qs, xn_ds, lo_silu_out, inject_out, scale, hc_lr, hc, n_tokens);
     } else {
-        hc_down_split_silu_q8_0_coop4_kernel<4><<<dim3(n_rows, (n_tokens + 3) / 4), block, 0, s>>>(
+        hc_down_split_silu_q8_0_coop4_kernel<32><<<dim3(n_rows, (n_tokens + 31) / 32), block, 0, s>>>(
             w_qs, w_ds, xn_qs, xn_ds, lo_silu_out, inject_out, scale, hc_lr, hc, n_tokens);
     }
 }
 
-// 1-pass Q8_0 dp4a HC Up + Pre-Gated Mean + Optional Fused Q8_1 Quantization (deletes all 81 quantize launches!)
-// 8 lanes/elem (quarter-warp) -> 32 elems/CTA = 1 Q8_1 block in 1 SINGLE PASS, 8x pre-issued 128B-coalesced loads!
+// 1-pass Q8_0 dp4a HC Up + Pre-Gated Mean + Optional Fused Q8_1 Quantization (zero atomics, zero L2 stalls!)
 template <int T_TILE>
 __global__ void hc_up_pre_gated_mean_q8_0_q8_kernel(
     const int8_t* __restrict__ w_up_qs,
@@ -231,10 +242,11 @@ __global__ void hc_up_pre_gated_mean_q8_0_q8_kernel(
     }
     __syncthreads();
 
-    if (wid < T_TILE) {
-        int tok = tok0 + wid;
+    #pragma unroll
+    for (int t = wid; t < T_TILE; t += 8) {
+        int tok = tok0 + t;
         if (tok < n_tokens) {
-            float val = s_mixed[wid][lane];
+            float val = s_mixed[t][lane];
             int dout = d_base + lane;
             mixed_out[(int64_t)tok * n_embd + dout] = val;
             if (out_qs != nullptr) {
@@ -267,8 +279,17 @@ extern "C" void q4_hc_up_pre_gated_mean_q8_0_q8(
     if (n_tokens == 1) {
         hc_up_pre_gated_mean_q8_0_q8_kernel<1><<<dim3(n_embd / 32, 1), block, 0, s>>>(
             w_up_qs, w_up_ds, lo_silu, xn, mixed_out, out_qs, out_ds, n_embd, n_tokens);
+    } else if (n_tokens <= 4) {
+        hc_up_pre_gated_mean_q8_0_q8_kernel<4><<<dim3(n_embd / 32, 1), block, 0, s>>>(
+            w_up_qs, w_up_ds, lo_silu, xn, mixed_out, out_qs, out_ds, n_embd, n_tokens);
+    } else if (n_tokens <= 16) {
+        hc_up_pre_gated_mean_q8_0_q8_kernel<8><<<dim3(n_embd / 32, (n_tokens + 7) / 8), block, 0, s>>>(
+            w_up_qs, w_up_ds, lo_silu, xn, mixed_out, out_qs, out_ds, n_embd, n_tokens);
+    } else if (n_tokens <= 64) {
+        hc_up_pre_gated_mean_q8_0_q8_kernel<16><<<dim3(n_embd / 32, (n_tokens + 15) / 16), block, 0, s>>>(
+            w_up_qs, w_up_ds, lo_silu, xn, mixed_out, out_qs, out_ds, n_embd, n_tokens);
     } else {
-        hc_up_pre_gated_mean_q8_0_q8_kernel<4><<<dim3(n_embd / 32, (n_tokens + 3) / 4), block, 0, s>>>(
+        hc_up_pre_gated_mean_q8_0_q8_kernel<32><<<dim3(n_embd / 32, (n_tokens + 31) / 32), block, 0, s>>>(
             w_up_qs, w_up_ds, lo_silu, xn, mixed_out, out_qs, out_ds, n_embd, n_tokens);
     }
 }
@@ -485,23 +506,24 @@ extern "C" void q4_hc_up_pre_gated_mean_bf16(
     }
 }
 
-// Split merged [T, hc_lr + hc] -> lo_silu [T, hc_lr] and inject [T, hc]
+// Split merged [T, in_stride] -> lo_silu [T, hc_lr] and inject [T, hc]
 __global__ void hc_split_silu_inject_kernel(
     const float* __restrict__ lo_inject,
     float* __restrict__ lo_silu,
     float* __restrict__ inject,
     int hc_lr,
-    int hc)
+    int hc,
+    int in_stride)
 {
     int tok = blockIdx.y;
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    int stride = hc_lr + hc;
+    int total = hc_lr + hc;
     if (i < hc_lr) {
-        float v = lo_inject[(int64_t)tok * stride + i];
+        float v = lo_inject[(int64_t)tok * in_stride + i];
         lo_silu[(int64_t)tok * hc_lr + i] = silu_f(v);
-    } else if (i < stride) {
+    } else if (i < total) {
         int c = i - hc_lr;
-        inject[(int64_t)tok * hc + c] = lo_inject[(int64_t)tok * stride + i];
+        inject[(int64_t)tok * hc + c] = lo_inject[(int64_t)tok * in_stride + i];
     }
 }
 
@@ -518,7 +540,24 @@ extern "C" void q4_hc_split_silu_inject(
     dim3 block(256);
     dim3 grid((total + 255) / 256, n_tokens);
     hc_split_silu_inject_kernel<<<grid, block, 0, (cudaStream_t)stream>>>(
-        lo_inject, lo_silu, inject, hc_lr, hc);
+        lo_inject, lo_silu, inject, hc_lr, hc, total);
+}
+
+extern "C" void q4_hc_split_silu_inject_strided(
+    const float* lo_inject,
+    float* lo_silu,
+    float* inject,
+    int hc_lr,
+    int hc,
+    int in_stride,
+    int n_tokens,
+    void* stream)
+{
+    int total = hc_lr + hc;
+    dim3 block(256);
+    dim3 grid((total + 255) / 256, n_tokens);
+    hc_split_silu_inject_kernel<<<grid, block, 0, (cudaStream_t)stream>>>(
+        lo_inject, lo_silu, inject, hc_lr, hc, in_stride);
 }
 
 __global__ void silu_inplace_kernel(float* __restrict__ x, int64_t n) {
@@ -532,24 +571,55 @@ extern "C" void q4_silu_inplace(float* x, int64_t n, void* stream) {
     silu_inplace_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(x, n);
 }
 
-// mixed[tok, d] = (1/hc) * sum_c xn[tok, c, d] * sigmoid(gate[tok, c, d])
-__global__ void hc_pre_gated_mean_kernel(
+// Vectorized float4 mixed[tok, d] = (1/hc) * sum_c xn[tok, c, d] * sigmoid(gate[tok, c, d])
+// + optional fused Q8_1 quantization directly from registers (eliminates 40 quantize launches before MoE!)
+__global__ void hc_pre_gated_mean_f4_q8_kernel(
     const float* __restrict__ xn,
     const float* __restrict__ gate,
     float* __restrict__ mixed,
-    int n_embd,
+    int8_t* __restrict__ out_qs,
+    float* __restrict__ out_ds,
+    int n_embd4,
     int hc)
 {
     int tok = blockIdx.y;
-    int d = blockIdx.x * blockDim.x + threadIdx.x;
-    if (d >= n_embd) return;
-    float sum = 0.0f;
-    int64_t base = (int64_t)tok * hc * n_embd + d;
+    int d4 = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d4 >= n_embd4) return;
+    int64_t base4 = (int64_t)tok * hc * n_embd4 + d4;
+    const float4* x4 = reinterpret_cast<const float4*>(xn);
+    const float4* g4 = reinterpret_cast<const float4*>(gate);
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
     for (int c = 0; c < hc; ++c) {
-        int64_t idx = base + (int64_t)c * n_embd;
-        sum = fmaf(xn[idx], sigmoid_f(gate[idx]), sum);
+        int64_t idx = base4 + (int64_t)c * n_embd4;
+        float4 xv = x4[idx];
+        float4 gv = g4[idx];
+        s0 = fmaf(xv.x, sigmoid_f(gv.x), s0);
+        s1 = fmaf(xv.y, sigmoid_f(gv.y), s1);
+        s2 = fmaf(xv.z, sigmoid_f(gv.z), s2);
+        s3 = fmaf(xv.w, sigmoid_f(gv.w), s3);
     }
-    mixed[(int64_t)tok * n_embd + d] = sum * (1.0f / (float)hc);
+    float inv_hc = 1.0f / (float)hc;
+    s0 *= inv_hc; s1 *= inv_hc; s2 *= inv_hc; s3 *= inv_hc;
+    int64_t out_idx4 = (int64_t)tok * n_embd4 + d4;
+    reinterpret_cast<float4*>(mixed)[out_idx4] = make_float4(s0, s1, s2, s3);
+
+    if (out_qs != nullptr) {
+        // 8 consecutive threads = 8 * 4 = 32 floats = 1 exact Q8_1 block!
+        float am = fmaxf(fmaxf(fabsf(s0), fabsf(s1)), fmaxf(fabsf(s2), fabsf(s3)));
+        am = quarter_warp_reduce_max(am);
+        float d = am * (1.0f / 127.0f);
+        float id = (am > 0.0f) ? (127.0f / am) : 0.0f;
+        reinterpret_cast<char4*>(out_qs)[out_idx4] = make_char4(
+            (signed char)max(-127, min(127, __float2int_rn(s0 * id))),
+            (signed char)max(-127, min(127, __float2int_rn(s1 * id))),
+            (signed char)max(-127, min(127, __float2int_rn(s2 * id))),
+            (signed char)max(-127, min(127, __float2int_rn(s3 * id)))
+        );
+        if ((threadIdx.x & 7) == 0) {
+            int nb = n_embd4 >> 3;
+            out_ds[(int64_t)tok * nb + (d4 >> 3)] = d;
+        }
+    }
 }
 
 extern "C" void q4_hc_pre_gated_mean(
@@ -561,10 +631,29 @@ extern "C" void q4_hc_pre_gated_mean(
     int n_tokens,
     void* stream)
 {
+    int n_embd4 = n_embd >> 2;
     dim3 block(256);
-    dim3 grid((n_embd + 255) / 256, n_tokens);
-    hc_pre_gated_mean_kernel<<<grid, block, 0, (cudaStream_t)stream>>>(
-        xn, gate, mixed, n_embd, hc);
+    dim3 grid((n_embd4 + 255) / 256, n_tokens);
+    hc_pre_gated_mean_f4_q8_kernel<<<grid, block, 0, (cudaStream_t)stream>>>(
+        xn, gate, mixed, nullptr, nullptr, n_embd4, hc);
+}
+
+extern "C" void q4_hc_pre_gated_mean_q8(
+    const float* xn,
+    const float* gate,
+    float* mixed,
+    int8_t* out_qs,
+    float* out_ds,
+    int n_embd,
+    int hc,
+    int n_tokens,
+    void* stream)
+{
+    int n_embd4 = n_embd >> 2;
+    dim3 block(256);
+    dim3 grid((n_embd4 + 255) / 256, n_tokens);
+    hc_pre_gated_mean_f4_q8_kernel<<<grid, block, 0, (cudaStream_t)stream>>>(
+        xn, gate, mixed, out_qs, out_ds, n_embd4, hc);
 }
 
 // Vectorized float4 HC combine: res_hc[tok, c, d] += block_out[tok, d] * (2.0 * sigmoid(inject[tok, c]))
@@ -823,6 +912,148 @@ __global__ void mtp_concat_norm_kernel(
         out[d]          = ep[d] * inv_e * enorm_w[d];
         out[n_embd + d] = hp[d] * inv_h * hw[d];
     }
+}
+
+// Fused HC Combine + Grouped RMSNorm (+ optional Q8_1 quantization) for n_embd == 2048!
+// Updates res_hc IN-PLACE and immediately normalizes in registers -> deletes 79 launches & 79 DRAM round-trips!
+__global__ void hc_combine_and_rms_norm_2048_kernel(
+    float* __restrict__ res_hc,
+    const float* __restrict__ block_out,
+    const float* __restrict__ inject,
+    const float* __restrict__ gamma,
+    float* __restrict__ xn,
+    int8_t* __restrict__ xn_qs,
+    float* __restrict__ xn_ds,
+    int hc,
+    float eps)
+{
+    int tok = blockIdx.y;
+    int c = blockIdx.x;
+    int tid = threadIdx.x; // 256 threads -> 2 float4s (8 floats) per thread = 2048 floats!
+    int64_t ch_off = ((int64_t)tok * hc + c) * 2048;
+    float4* rp = reinterpret_cast<float4*>(res_hc + ch_off);
+    const float4* bp = reinterpret_cast<const float4*>(block_out + (int64_t)tok * 2048);
+    const float4* gp = reinterpret_cast<const float4*>(gamma + (int64_t)c * 2048);
+    float4* out = reinterpret_cast<float4*>(xn + ch_off);
+
+    float w = 2.0f * sigmoid_f(inject[(int64_t)tok * hc + c]);
+    float4 b0 = bp[tid];
+    float4 b1 = bp[tid + 256];
+    float4 r_in0 = rp[tid];
+    float4 r_in1 = rp[tid + 256];
+
+    float4 v0 = make_float4(fmaf(b0.x, w, r_in0.x), fmaf(b0.y, w, r_in0.y), fmaf(b0.z, w, r_in0.z), fmaf(b0.w, w, r_in0.w));
+    float4 v1 = make_float4(fmaf(b1.x, w, r_in1.x), fmaf(b1.y, w, r_in1.y), fmaf(b1.z, w, r_in1.z), fmaf(b1.w, w, r_in1.w));
+    rp[tid]       = v0;
+    rp[tid + 256] = v1;
+
+    float ss = v0.x * v0.x + v0.y * v0.y + v0.z * v0.z + v0.w * v0.w
+             + v1.x * v1.x + v1.y * v1.y + v1.z * v1.z + v1.w * v1.w;
+
+    __shared__ float smem[8];
+    int lane = tid & 31;
+    int wid = tid >> 5;
+    ss = warp_reduce_sum(ss);
+    if (lane == 0) smem[wid] = ss;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < 8) ? smem[lane] : 0.0f;
+        v = warp_reduce_sum(v);
+        if (lane == 0) smem[0] = rsqrtf(v * (1.0f / 2048.0f) + eps);
+    }
+    __syncthreads();
+    float inv = smem[0];
+
+    float4 g0 = gp[tid];
+    float4 g1 = gp[tid + 256];
+    float4 r0 = make_float4(v0.x * inv * g0.x, v0.y * inv * g0.y, v0.z * inv * g0.z, v0.w * inv * g0.w);
+    float4 r1 = make_float4(v1.x * inv * g1.x, v1.y * inv * g1.y, v1.z * inv * g1.z, v1.w * inv * g1.w);
+    out[tid]       = r0;
+    out[tid + 256] = r1;
+
+    if (xn_qs != nullptr) {
+        int qid = lane >> 3;
+        int qlane = lane & 7;
+        int b0_i = wid * 4 + qid;
+        int b1_i = 32 + wid * 4 + qid;
+        int64_t ds_base = ((int64_t)tok * hc + c) * 64;
+        char4* qout = reinterpret_cast<char4*>(xn_qs + ch_off);
+
+        float am0 = fmaxf(fmaxf(fabsf(r0.x), fabsf(r0.y)), fmaxf(fabsf(r0.z), fabsf(r0.w)));
+        am0 = quarter_warp_reduce_max(am0);
+        float d0 = am0 * (1.0f / 127.0f);
+        float id0 = (am0 > 0.0f) ? (127.0f / am0) : 0.0f;
+        qout[tid] = make_char4(
+            (signed char)max(-127, min(127, __float2int_rn(r0.x * id0))),
+            (signed char)max(-127, min(127, __float2int_rn(r0.y * id0))),
+            (signed char)max(-127, min(127, __float2int_rn(r0.z * id0))),
+            (signed char)max(-127, min(127, __float2int_rn(r0.w * id0)))
+        );
+        if (qlane == 0) xn_ds[ds_base + b0_i] = d0;
+
+        float am1 = fmaxf(fmaxf(fabsf(r1.x), fabsf(r1.y)), fmaxf(fabsf(r1.z), fabsf(r1.w)));
+        am1 = quarter_warp_reduce_max(am1);
+        float d1 = am1 * (1.0f / 127.0f);
+        float id1 = (am1 > 0.0f) ? (127.0f / am1) : 0.0f;
+        qout[tid + 256] = make_char4(
+            (signed char)max(-127, min(127, __float2int_rn(r1.x * id1))),
+            (signed char)max(-127, min(127, __float2int_rn(r1.y * id1))),
+            (signed char)max(-127, min(127, __float2int_rn(r1.z * id1))),
+            (signed char)max(-127, min(127, __float2int_rn(r1.w * id1)))
+        );
+        if (qlane == 0) xn_ds[ds_base + b1_i] = d1;
+    }
+}
+
+extern "C" void q4_hc_combine_and_rms_norm(
+    float* res_hc,
+    const float* block_out,
+    const float* inject,
+    const float* gamma,
+    float* xn,
+    int8_t* xn_qs,
+    float* xn_ds,
+    int n_embd,
+    int hc,
+    int n_tokens,
+    float eps,
+    void* stream)
+{
+    if (n_embd == 2048) {
+        dim3 block(256);
+        dim3 grid(hc, n_tokens);
+        hc_combine_and_rms_norm_2048_kernel<<<grid, block, 0, (cudaStream_t)stream>>>(
+            res_hc, block_out, inject, gamma, xn, xn_qs, xn_ds, hc, eps);
+    } else {
+        q4_hc_combine(res_hc, block_out, inject, n_embd, hc, n_tokens, stream);
+        q4_hc_grouped_rms_norm(res_hc, gamma, xn, xn_qs, xn_ds, n_embd, hc, n_tokens, eps, stream);
+    }
+}
+
+// Device-side greedy MTP chain step advance (zero GPU-CPU sync between chained MTP draft steps!)
+__global__ void mtp_chain_step_advance_kernel(
+    const int32_t* __restrict__ argmax_idx,
+    int32_t* __restrict__ draft_out,
+    int32_t* __restrict__ tok_ids_dev,
+    int32_t* __restrict__ mtp_pos_dev,
+    int step_idx)
+{
+    int32_t tok = argmax_idx[0];
+    draft_out[step_idx] = tok;
+    tok_ids_dev[0] = tok;
+    mtp_pos_dev[0] += 1;
+}
+
+extern "C" void q4_mtp_chain_step_advance(
+    const int32_t* argmax_idx,
+    int32_t* draft_out,
+    int32_t* tok_ids_dev,
+    int32_t* mtp_pos_dev,
+    int step_idx,
+    void* stream)
+{
+    mtp_chain_step_advance_kernel<<<1, 1, 0, (cudaStream_t)stream>>>(
+        argmax_idx, draft_out, tok_ids_dev, mtp_pos_dev, step_idx);
 }
 
 extern "C" void q4_mtp_concat_norm(

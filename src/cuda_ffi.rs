@@ -26,6 +26,12 @@ unsafe extern "C" {
     pub fn q4_cuda_graph_launch(graph_exec: *mut c_void, stream: *mut c_void) -> i32;
     pub fn q4_cuda_graph_destroy(graph_exec: *mut c_void);
 
+    pub fn q4_cuda_event_create() -> *mut c_void;
+    pub fn q4_cuda_event_destroy(ev: *mut c_void);
+    pub fn q4_cuda_event_record(ev: *mut c_void, stream: *mut c_void) -> i32;
+    pub fn q4_cuda_event_elapsed_ms(start_ev: *mut c_void, end_ev: *mut c_void) -> f32;
+    pub fn q4_cuda_mem_info(free_bytes: *mut usize, total_bytes: *mut usize) -> i32;
+
     pub fn q4_cublas_create(stream: *mut c_void) -> *mut c_void;
     pub fn q4_cublas_destroy(handle: *mut c_void);
 
@@ -94,6 +100,16 @@ unsafe extern "C" {
         k_cols: i32,
         n_tokens: i32,
         stream: *mut c_void,
+    );
+    pub fn q4_gemm_bf16_cublas_xbf16(
+        cublas_handle: *mut c_void,
+        w_bf16: *const u16,
+        x_bf16: *const u16,
+        y_f32: *mut f32,
+        scale: f32,
+        n_rows: i32,
+        k_cols: i32,
+        n_tokens: i32,
     );
     pub fn q4_gemm_bf16_cublas(
         cublas_handle: *mut c_void,
@@ -221,6 +237,17 @@ unsafe extern "C" {
         n_tokens: i32,
         stream: *mut c_void,
     );
+    pub fn q4_hc_pre_gated_mean_q8(
+        xn: *const f32,
+        gate: *const f32,
+        mixed: *mut f32,
+        out_qs: *mut i8,
+        out_ds: *mut f32,
+        n_embd: i32,
+        hc: i32,
+        n_tokens: i32,
+        stream: *mut c_void,
+    );
     pub fn q4_hc_combine(
         res_hc: *mut f32,
         block_out: *const f32,
@@ -230,6 +257,20 @@ unsafe extern "C" {
         n_tokens: i32,
         stream: *mut c_void,
     );
+    pub fn q4_hc_combine_and_rms_norm(
+        res_hc: *mut f32,
+        block_out: *const f32,
+        inject: *const f32,
+        gamma: *const f32,
+        xn: *mut f32,
+        xn_qs: *mut i8,
+        xn_ds: *mut f32,
+        n_embd: i32,
+        hc: i32,
+        n_tokens: i32,
+        eps: f32,
+        stream: *mut c_void,
+    );
     pub fn q4_silu_inplace(x: *mut f32, n: i64, stream: *mut c_void);
     pub fn q4_hc_split_silu_inject(
         lo_inject: *const f32,
@@ -237,6 +278,16 @@ unsafe extern "C" {
         inject: *mut f32,
         hc_lr: i32,
         hc: i32,
+        n_tokens: i32,
+        stream: *mut c_void,
+    );
+    pub fn q4_hc_split_silu_inject_strided(
+        lo_inject: *const f32,
+        lo_silu: *mut f32,
+        inject: *mut f32,
+        hc_lr: i32,
+        hc: i32,
+        in_stride: i32,
         n_tokens: i32,
         stream: *mut c_void,
     );
@@ -375,6 +426,27 @@ unsafe extern "C" {
         n_tokens: i32,
         stream: *mut c_void,
     );
+    pub fn q4_gqa_attention_and_gate_q8(
+        q: *const f32,
+        gate: *const f32,
+        k_cache_q8: *const i8,
+        v_cache_q8: *const i8,
+        k_scales_f16: *const u16,
+        v_scales_f16: *const u16,
+        top_pool_ids: *const i32,
+        pos_dev: *const i32,
+        attn_out: *mut f32,
+        out_qs: *mut i8,
+        out_ds: *mut f32,
+        split_scratch: *mut f32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        compress_ratio: i32,
+        top_k_budget: i32,
+        n_tokens: i32,
+        stream: *mut c_void,
+    );
 
     pub fn q4_moe_router_topk_and_shexp_gate(
         logits: *const f32,
@@ -501,6 +573,14 @@ unsafe extern "C" {
         hc: i32,
         n_tokens: i32,
         eps: f32,
+        stream: *mut c_void,
+    );
+    pub fn q4_mtp_chain_step_advance(
+        argmax_idx: *const i32,
+        draft_out: *mut i32,
+        tok_ids_dev: *mut i32,
+        mtp_pos_dev: *mut i32,
+        step_idx: i32,
         stream: *mut c_void,
     );
     pub fn q4_argmax_f32(
@@ -662,6 +742,96 @@ unsafe extern "C" {
         n_tokens: i32,
         stream: *mut c_void,
     );
+    pub fn q4_dequant_nvfp4_to_bf16(
+        w_qs: *const u8,
+        w_scales: *const u8,
+        tensor_scale: f32,
+        dst_bf16: *mut u16,
+        n_rows: i64,
+        k_cols: i64,
+        stream: *mut c_void,
+    );
+    pub fn q4_swiglu_inplace(gate_io: *mut f32, up_in: *const f32, n: i64, stream: *mut c_void);
+    pub fn q4_scale_rows_inplace(
+        mat: *mut f32,
+        row_scales: *const f32,
+        n_tokens: i32,
+        hidden: i32,
+        stream: *mut c_void,
+    );
+    pub fn q4_moe_group_tokens_by_expert(
+        topk_ids: *const i32,
+        topk_weights: *const f32,
+        exp_offsets: *mut i32,
+        sorted_tok_slot: *mut i32,
+        sorted_weights: *mut f32,
+        worklist: *mut i32,
+        gpu_expert_limit: i32,
+        n_experts: i32,
+        top_k: i32,
+        n_tokens: i32,
+        include_shared: i32,
+        stream: *mut c_void,
+    );
+    pub fn q4_moe_gate_up_swiglu_nvfp4_grouped(
+        gate_qs: *const u8,
+        gate_scales: *const u8,
+        gate_tscales: *const f32,
+        up_qs: *const u8,
+        up_scales: *const u8,
+        up_tscales: *const f32,
+        sh_gate_qs: *const u8,
+        sh_gate_scales: *const u8,
+        sh_gate_ts: f32,
+        sh_up_qs: *const u8,
+        sh_up_scales: *const u8,
+        sh_up_ts: f32,
+        x_qs: *const i8,
+        x_ds: *const f32,
+        worklist: *const i32,
+        sorted_tok_slot: *const i32,
+        inter_qs: *mut i8,
+        inter_ds: *mut f32,
+        gpu_expert_limit: i32,
+        hidden: i32,
+        inter_local: i32,
+        top_k: i32,
+        n_tokens: i32,
+        stream: *mut c_void,
+    );
+    pub fn q4_shexp_down_nvfp4_q8_grouped(
+        sh_down_qs: *const u8,
+        sh_down_scales: *const u8,
+        sh_down_ts: f32,
+        shexp_gate_scalar: *const f32,
+        inter_qs: *const i8,
+        inter_ds: *const f32,
+        moe_out: *mut f32,
+        hidden: i32,
+        inter_local: i32,
+        top_k: i32,
+        n_slots: i32,
+        n_tokens: i32,
+        stream: *mut c_void,
+    );
+    pub fn q4_moe_down_nvfp4_grouped_add(
+        down_qs: *const u8,
+        down_scales: *const u8,
+        down_tscales: *const f32,
+        inter_qs: *const i8,
+        inter_ds: *const f32,
+        worklist: *const i32,
+        sorted_tok_slot: *const i32,
+        sorted_weights: *const f32,
+        moe_out: *mut f32,
+        gpu_expert_limit: i32,
+        hidden: i32,
+        inter_local: i32,
+        top_k: i32,
+        n_slots: i32,
+        n_tokens: i32,
+        stream: *mut c_void,
+    );
 }
 
 
@@ -698,6 +868,48 @@ impl DevBuf {
             }
             Ok(Self { dev, ptr, bytes, is_host: true })
         }
+    }
+
+    pub fn alloc_zero_copy_host_zeroed(dev: i32, bytes: usize) -> Result<Self> {
+        let buf = Self::alloc_zero_copy_host(dev, bytes)?;
+        unsafe {
+            std::ptr::write_bytes(buf.ptr as *mut u8, 0, bytes);
+        }
+        Ok(buf)
+    }
+
+    /// Copy `bytes` from this buffer (VRAM or Zero-Copy pinned host) into a host byte slice.
+    /// Caller must ensure any preceding GPU writes on `stream` are synchronized when `self.is_host`.
+    pub unsafe fn copy_to_host_async(&self, dst: *mut u8, bytes: usize, stream: *mut c_void) {
+        if bytes == 0 {
+            return;
+        }
+        unsafe {
+            if self.is_host {
+                std::ptr::copy_nonoverlapping(self.ptr as *const u8, dst, bytes);
+            } else {
+                q4_cuda_memcpy_d2h(dst as *mut c_void, self.ptr, bytes, stream);
+            }
+        }
+    }
+
+    /// Copy `bytes` from a host byte slice into this buffer (VRAM or Zero-Copy pinned host).
+    pub unsafe fn copy_from_host_async(&self, src: *const u8, bytes: usize, stream: *mut c_void) {
+        if bytes == 0 {
+            return;
+        }
+        unsafe {
+            if self.is_host {
+                std::ptr::copy_nonoverlapping(src, self.ptr as *mut u8, bytes);
+            } else {
+                q4_cuda_memcpy_h2d(self.ptr, src as *const c_void, bytes, stream);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_host(&self) -> bool {
+        self.is_host
     }
 
     #[inline]

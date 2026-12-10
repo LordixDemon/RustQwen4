@@ -272,7 +272,19 @@
             </select>
           </div>
 
-          <label class="toggle-row">
+          <div class="control-group">
+            <label class="field-label" for="chatEffortSelect">🧠 Уровень рассуждения (Reasoning Effort)</label>
+            <select id="chatEffortSelect" class="select">
+              <option value="off">⚡ Off — Без &lt;think&gt; (мгновенный ответ)</option>
+              <option value="low">💨 Low — Быстрое компактное размышление</option>
+              <option value="high" selected>🧠 High — Глубокое (стандарт Qwen4)</option>
+              <option value="xhigh">🔥 XHigh — Нативный максимум Qwen4</option>
+              <option value="max">💎 Max — XHigh + 1× глубокая самопроверка</option>
+              <option value="ultra">🚀 Ultra — XHigh + 3× критическая самопроверка (≥2K think)</option>
+            </select>
+          </div>
+
+          <label class="toggle-row" style="display:none;">
             <span style="font-size:0.83rem;font-weight:600;">💭 Режим размышления (&lt;think&gt;)</span>
             <input type="checkbox" id="chatThinkingToggle" checked />
           </label>
@@ -293,11 +305,14 @@
           <div class="control-group">
             <label class="field-label" for="chatMaxTokens">Максимум токенов</label>
             <select id="chatMaxTokens" class="select">
-              <option value="128">128 токенов (мгновенно)</option>
-              <option value="256">256 токенов</option>
-              <option value="512" selected>512 токенов</option>
+              <option value="256">256 токенов (мгновенно)</option>
+              <option value="512">512 токенов</option>
               <option value="1024">1024 токена</option>
-              <option value="2048">2048 токенов</option>
+              <option value="2048" selected>2048 токенов</option>
+              <option value="4096">4096 токенов (High / Код)</option>
+              <option value="8192">8192 токенов (XHigh)</option>
+              <option value="16384">16384 токенов (Max)</option>
+              <option value="32768">32768 токенов (Ultra)</option>
             </select>
           </div>
 

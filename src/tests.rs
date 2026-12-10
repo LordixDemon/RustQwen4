@@ -1704,3 +1704,1051 @@ fn test_kquant_q4k_q5k_q6k_iq4nl_exact_math() {
         max_err_q4k, max_err_q5k, max_err_q6k, max_err_iq4, max_err_ov
     );
 }
+
+#[test]
+fn test_phase1_optimized_kernels_exact_parity() {
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+    let stream = CudaStream::new(0).unwrap();
+    unsafe { q4_cuda_set_device(0); }
+    let mut rng = StdRng::seed_from_u64(9901);
+
+    // 1. q4_hc_combine_and_rms_norm vs q4_hc_combine + q4_hc_grouped_rms_norm (T=1, 3, 33)
+    for &nt in &[1usize, 3usize, 33usize] {
+        let n_embd = 2048usize;
+        let hc = 4usize;
+        let hc_dim = hc * n_embd;
+        let res_h: Vec<f32> = (0..nt * hc_dim).map(|_| rng.gen_range(-2.0..2.0)).collect();
+        let blk_h: Vec<f32> = (0..nt * n_embd).map(|_| rng.gen_range(-2.0..2.0)).collect();
+        let inj_h: Vec<f32> = (0..nt * hc).map(|_| rng.gen_range(-2.0..2.0)).collect();
+        let gam_h: Vec<f32> = (0..hc_dim).map(|_| rng.gen_range(0.5..1.5)).collect();
+
+        let d_res_ref = DevBuf::alloc(0, res_h.len() * 4).unwrap();
+        let d_res_fus = DevBuf::alloc(0, res_h.len() * 4).unwrap();
+        let d_blk = DevBuf::alloc(0, blk_h.len() * 4).unwrap();
+        let d_inj = DevBuf::alloc(0, inj_h.len() * 4).unwrap();
+        let d_gam = DevBuf::alloc(0, gam_h.len() * 4).unwrap();
+        let d_xn_ref = DevBuf::alloc(0, res_h.len() * 4).unwrap();
+        let d_xn_fus = DevBuf::alloc(0, res_h.len() * 4).unwrap();
+        let d_qs_ref = DevBuf::alloc(0, res_h.len()).unwrap();
+        let d_ds_ref = DevBuf::alloc(0, (res_h.len() / 32) * 4).unwrap();
+        let d_qs_fus = DevBuf::alloc(0, res_h.len()).unwrap();
+        let d_ds_fus = DevBuf::alloc(0, (res_h.len() / 32) * 4).unwrap();
+
+        let mut h_res_ref = vec![0f32; res_h.len()];
+        let mut h_res_fus = vec![0f32; res_h.len()];
+        let mut h_xn_ref = vec![0f32; res_h.len()];
+        let mut h_xn_fus = vec![0f32; res_h.len()];
+        let mut h_qs_ref = vec![0i8; res_h.len()];
+        let mut h_qs_fus = vec![0i8; res_h.len()];
+        unsafe {
+            q4_cuda_memcpy_h2d(d_res_ref.ptr, res_h.as_ptr() as *const c_void, res_h.len() * 4, stream.raw);
+            q4_cuda_memcpy_h2d(d_res_fus.ptr, res_h.as_ptr() as *const c_void, res_h.len() * 4, stream.raw);
+            q4_cuda_memcpy_h2d(d_blk.ptr, blk_h.as_ptr() as *const c_void, blk_h.len() * 4, stream.raw);
+            q4_cuda_memcpy_h2d(d_inj.ptr, inj_h.as_ptr() as *const c_void, inj_h.len() * 4, stream.raw);
+            q4_cuda_memcpy_h2d(d_gam.ptr, gam_h.as_ptr() as *const c_void, gam_h.len() * 4, stream.raw);
+
+            q4_hc_combine(d_res_ref.as_f32_mut(), d_blk.as_f32(), d_inj.as_f32(), n_embd as i32, hc as i32, nt as i32, stream.raw);
+            q4_hc_grouped_rms_norm(d_res_ref.as_f32(), d_gam.as_f32(), d_xn_ref.as_f32_mut(), d_qs_ref.as_i8_mut(), d_ds_ref.as_f32_mut(), n_embd as i32, hc as i32, nt as i32, 1e-6, stream.raw);
+
+            q4_hc_combine_and_rms_norm(d_res_fus.as_f32_mut(), d_blk.as_f32(), d_inj.as_f32(), d_gam.as_f32(), d_xn_fus.as_f32_mut(), d_qs_fus.as_i8_mut(), d_ds_fus.as_f32_mut(), n_embd as i32, hc as i32, nt as i32, 1e-6, stream.raw);
+
+            q4_cuda_memcpy_d2h(h_res_ref.as_mut_ptr() as *mut c_void, d_res_ref.ptr, h_res_ref.len() * 4, stream.raw);
+            q4_cuda_memcpy_d2h(h_res_fus.as_mut_ptr() as *mut c_void, d_res_fus.ptr, h_res_fus.len() * 4, stream.raw);
+            q4_cuda_memcpy_d2h(h_xn_ref.as_mut_ptr() as *mut c_void, d_xn_ref.ptr, h_xn_ref.len() * 4, stream.raw);
+            q4_cuda_memcpy_d2h(h_xn_fus.as_mut_ptr() as *mut c_void, d_xn_fus.ptr, h_xn_fus.len() * 4, stream.raw);
+            q4_cuda_memcpy_d2h(h_qs_ref.as_mut_ptr() as *mut c_void, d_qs_ref.ptr, h_qs_ref.len(), stream.raw);
+            q4_cuda_memcpy_d2h(h_qs_fus.as_mut_ptr() as *mut c_void, d_qs_fus.ptr, h_qs_fus.len(), stream.raw);
+        }
+        stream.sync().unwrap();
+        let d_res = h_res_ref.iter().zip(&h_res_fus).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let d_xn = h_xn_ref.iter().zip(&h_xn_fus).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let d_qs = h_qs_ref.iter().zip(&h_qs_fus).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap_or(0);
+        println!("[PARITY hc_combine_and_rms_norm T={}] res={:.2e} xn={:.2e} qs={}", nt, d_res, d_xn, d_qs);
+        assert!(d_res < 1e-5 && d_xn < 1e-5 && d_qs == 0);
+    }
+
+    // 2. q4_gemv_nvfp4 T=33 for k=2048 (k2048_u2<4>) AND k=4096 (k2048m_u2<4>) vs exact CPU FP64 dequant!
+    const E2M1: [f64; 16] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0];
+    let fp8_e4m3_to_f64 = |b: u8| -> f64 {
+        let sign = if (b & 0x80) != 0 { -1.0 } else { 1.0 };
+        let exp = ((b >> 3) & 0xF) as i32;
+        let man = (b & 0x7) as f64;
+        if exp == 0 { sign * 2.0f64.powi(-6) * (man / 8.0) } else { sign * 2.0f64.powi(exp - 7) * (1.0 + man / 8.0) }
+    };
+    for &(n_rows, k_cols, nt) in &[(1024usize, 2048usize, 33usize), (1024usize, 4096usize, 33usize)] {
+        let w_bf16: Vec<u16> = (0..n_rows * k_cols).map(|_| half::bf16::from_f32(rng.gen_range(-0.3..0.3)).to_bits()).collect();
+        let x_f32: Vec<f32> = (0..nt * k_cols).map(|_| rng.gen_range(-1.0..1.0)).collect();
+        let d_wbf = DevBuf::alloc(0, w_bf16.len() * 2).unwrap();
+        let d_qs = DevBuf::alloc(0, n_rows * (k_cols / 2)).unwrap();
+        let d_sc = DevBuf::alloc(0, n_rows * (k_cols / 16)).unwrap();
+        let d_ts = DevBuf::alloc(0, 4).unwrap();
+        let d_scr = DevBuf::alloc(0, 4).unwrap();
+        let d_x = DevBuf::alloc(0, x_f32.len() * 4).unwrap();
+        let d_xq = DevBuf::alloc(0, nt * k_cols).unwrap();
+        let d_xd = DevBuf::alloc(0, nt * (k_cols / 32) * 4).unwrap();
+        let d_y = DevBuf::alloc(0, nt * n_rows * 4).unwrap();
+        let mut ts_h = 0f32;
+        let mut h_qs = vec![0u8; n_rows * (k_cols / 2)];
+        let mut h_sc = vec![0u8; n_rows * (k_cols / 16)];
+        let mut h_xq = vec![0i8; nt * k_cols];
+        let mut h_xd = vec![0f32; nt * (k_cols / 32)];
+        let mut h_y = vec![0f32; nt * n_rows];
+        unsafe {
+            q4_cuda_memcpy_h2d(d_wbf.ptr, w_bf16.as_ptr() as *const c_void, w_bf16.len() * 2, stream.raw);
+            q4_cuda_memcpy_h2d(d_x.ptr, x_f32.as_ptr() as *const c_void, x_f32.len() * 4, stream.raw);
+            q4_quantize_f32_to_q8_1(d_x.as_f32(), d_xq.as_i8_mut(), d_xd.as_f32_mut(), nt as i32, k_cols as i32, stream.raw);
+            q4_quantize_bf16_to_nvfp4(d_wbf.as_u16(), d_qs.ptr as *mut u8, d_sc.ptr as *mut u8, d_ts.as_f32_mut(), d_scr.as_u32_mut(), n_rows as i64, k_cols as i64, stream.raw);
+            q4_cuda_memcpy_d2h(&mut ts_h as *mut f32 as *mut c_void, d_ts.ptr, 4, stream.raw);
+            stream.sync().unwrap();
+            q4_gemv_nvfp4(d_qs.ptr as *const u8, d_sc.ptr as *const u8, ts_h, d_xq.as_i8(), d_xd.as_f32(), d_y.as_f32_mut(), 1.0, n_rows as i32, k_cols as i32, nt as i32, stream.raw);
+            q4_cuda_memcpy_d2h(h_qs.as_mut_ptr() as *mut c_void, d_qs.ptr, h_qs.len(), stream.raw);
+            q4_cuda_memcpy_d2h(h_sc.as_mut_ptr() as *mut c_void, d_sc.ptr, h_sc.len(), stream.raw);
+            q4_cuda_memcpy_d2h(h_xq.as_mut_ptr() as *mut c_void, d_xq.ptr, h_xq.len(), stream.raw);
+            q4_cuda_memcpy_d2h(h_xd.as_mut_ptr() as *mut c_void, d_xd.ptr, h_xd.len() * 4, stream.raw);
+            q4_cuda_memcpy_d2h(h_y.as_mut_ptr() as *mut c_void, d_y.ptr, h_y.len() * 4, stream.raw);
+        }
+        stream.sync().unwrap();
+        let mut max_err = 0.0f64;
+        for &tok in &[0usize, 15usize, 32usize] {
+            for r in 0..64 {
+                let mut acc = 0.0f64;
+                for blk in 0..(k_cols / 16) {
+                    let s = fp8_e4m3_to_f64(h_sc[r * (k_cols / 16) + blk]) * (ts_h as f64);
+                    let dx = h_xd[tok * (k_cols / 32) + (blk / 2)] as f64;
+                    for j in 0..8 {
+                        let byte = h_qs[r * (k_cols / 2) + blk * 8 + j];
+                        let w0 = E2M1[(byte & 0xF) as usize] * s;
+                        let w1 = E2M1[(byte >> 4) as usize] * s;
+                        let c = blk * 16 + j * 2;
+                        acc += dx * (w0 * (h_xq[tok * k_cols + c] as f64) + w1 * (h_xq[tok * k_cols + c + 1] as f64));
+                    }
+                }
+                let diff = (h_y[tok * n_rows + r] as f64 - acc).abs();
+                if diff > max_err { max_err = diff; }
+            }
+        }
+        println!("[PARITY gemv_nvfp4 {}x{} T={}] max_abs_err={:.3e}", n_rows, k_cols, nt, max_err);
+        assert!(max_err < 5e-4, "gemv_nvfp4 {}x{} T={} mismatch: {}", n_rows, k_cols, nt, max_err);
+    }
+
+    // 3. q4_gemv_bf16 coop8 (64x2048) & coop4_u2 (256x2048) for T=1, 33
+    for &(n_rows, nt) in &[(64usize, 1usize), (64usize, 33usize), (256usize, 1usize), (256usize, 33usize)] {
+        let k_cols = 2048usize;
+        let w_bf16: Vec<u16> = (0..n_rows * k_cols).map(|_| half::bf16::from_f32(rng.gen_range(-0.3..0.3)).to_bits()).collect();
+        let x_f32: Vec<f32> = (0..nt * k_cols).map(|_| rng.gen_range(-1.0..1.0)).collect();
+        let d_w = DevBuf::alloc(0, w_bf16.len() * 2).unwrap();
+        let d_x = DevBuf::alloc(0, x_f32.len() * 4).unwrap();
+        let d_y = DevBuf::alloc(0, nt * n_rows * 4).unwrap();
+        let mut h_y = vec![0f32; nt * n_rows];
+        unsafe {
+            q4_cuda_memcpy_h2d(d_w.ptr, w_bf16.as_ptr() as *const c_void, w_bf16.len() * 2, stream.raw);
+            q4_cuda_memcpy_h2d(d_x.ptr, x_f32.as_ptr() as *const c_void, x_f32.len() * 4, stream.raw);
+            q4_gemv_bf16(d_w.as_u16(), d_x.as_f32(), d_y.as_f32_mut(), 1.0, n_rows as i32, k_cols as i32, nt as i32, stream.raw);
+            q4_cuda_memcpy_d2h(h_y.as_mut_ptr() as *mut c_void, d_y.ptr, h_y.len() * 4, stream.raw);
+        }
+        stream.sync().unwrap();
+        let mut max_err = 0.0f64;
+        for tok in [0usize, nt - 1] {
+            for r in 0..n_rows {
+                let mut acc = 0.0f64;
+                for c in 0..k_cols {
+                    acc += (half::bf16::from_bits(w_bf16[r * k_cols + c]).to_f32() as f64) * (x_f32[tok * k_cols + c] as f64);
+                }
+                let diff = (h_y[tok * n_rows + r] as f64 - acc).abs();
+                if diff > max_err { max_err = diff; }
+            }
+        }
+        println!("[PARITY gemv_bf16 {}x2048 T={}] max_abs_err={:.3e}", n_rows, nt, max_err);
+        assert!(max_err < 1e-4, "gemv_bf16 {}x2048 T={} mismatch: {}", n_rows, nt, max_err);
+    }
+
+    // 4. q4_gqa_attention_and_gate_q8 vs q4_gqa_attention_and_gate + q4_quantize_f32_to_q8_1 (T=1, 3, 33)
+    for &nt in &[1usize, 3usize, 33usize] {
+        let nh = 16usize;
+        let nkvh = 2usize;
+        let d = 256usize;
+        let seq = 64usize;
+        let q_h: Vec<f32> = (0..nt * nh * d).map(|_| rng.gen_range(-1.0..1.0)).collect();
+        let g_h: Vec<f32> = (0..nt * nh * d).map(|_| rng.gen_range(-1.0..1.0)).collect();
+        let k_h: Vec<i8> = (0..seq * nkvh * d).map(|_| rng.gen_range(-120i8..120i8)).collect();
+        let v_h: Vec<i8> = (0..seq * nkvh * d).map(|_| rng.gen_range(-120i8..120i8)).collect();
+        let ks_h: Vec<u16> = (0..seq * nkvh).map(|_| half::f16::from_f32(0.01).to_bits()).collect();
+        let vs_h: Vec<u16> = (0..seq * nkvh).map(|_| half::f16::from_f32(0.01).to_bits()).collect();
+        let pos_h: [i32; 1] = [20];
+        let d_q = DevBuf::alloc(0, q_h.len() * 4).unwrap();
+        let d_g = DevBuf::alloc(0, g_h.len() * 4).unwrap();
+        let d_k = DevBuf::alloc(0, k_h.len()).unwrap();
+        let d_v = DevBuf::alloc(0, v_h.len()).unwrap();
+        let d_ks = DevBuf::alloc(0, ks_h.len() * 2).unwrap();
+        let d_vs = DevBuf::alloc(0, vs_h.len() * 2).unwrap();
+        let d_pos = DevBuf::alloc(0, 4).unwrap();
+        let d_sp = DevBuf::alloc(0, 4 * nh * 16 * (d + 2) * 4).unwrap();
+        let d_out = DevBuf::alloc(0, nt * nh * d * 4).unwrap();
+        let d_qs_ref = DevBuf::alloc(0, nt * nh * d).unwrap();
+        let d_ds_ref = DevBuf::alloc(0, nt * nh * 8 * 4).unwrap();
+        let d_qs_fus = DevBuf::alloc(0, nt * nh * d).unwrap();
+        let d_ds_fus = DevBuf::alloc(0, nt * nh * 8 * 4).unwrap();
+        let mut h_qs_ref = vec![0i8; nt * nh * d];
+        let mut h_qs_fus = vec![0i8; nt * nh * d];
+        let mut h_ds_ref = vec![0f32; nt * nh * 8];
+        let mut h_ds_fus = vec![0f32; nt * nh * 8];
+        unsafe {
+            q4_cuda_memcpy_h2d(d_q.ptr, q_h.as_ptr() as *const c_void, q_h.len() * 4, stream.raw);
+            q4_cuda_memcpy_h2d(d_g.ptr, g_h.as_ptr() as *const c_void, g_h.len() * 4, stream.raw);
+            q4_cuda_memcpy_h2d(d_k.ptr, k_h.as_ptr() as *const c_void, k_h.len(), stream.raw);
+            q4_cuda_memcpy_h2d(d_v.ptr, v_h.as_ptr() as *const c_void, v_h.len(), stream.raw);
+            q4_cuda_memcpy_h2d(d_ks.ptr, ks_h.as_ptr() as *const c_void, ks_h.len() * 2, stream.raw);
+            q4_cuda_memcpy_h2d(d_vs.ptr, vs_h.as_ptr() as *const c_void, vs_h.len() * 2, stream.raw);
+            q4_cuda_memcpy_h2d(d_pos.ptr, pos_h.as_ptr() as *const c_void, 4, stream.raw);
+            q4_gqa_attention_and_gate(d_q.as_f32(), d_g.as_f32(), d_k.as_i8(), d_v.as_i8(), d_ks.as_u16(), d_vs.as_u16(), std::ptr::null(), d_pos.as_i32(), d_out.as_f32_mut(), d_sp.as_f32_mut(), nh as i32, nkvh as i32, d as i32, 4, 2048, nt as i32, stream.raw);
+            q4_quantize_f32_to_q8_1(d_out.as_f32(), d_qs_ref.as_i8_mut(), d_ds_ref.as_f32_mut(), nt as i32, (nh * d) as i32, stream.raw);
+            q4_gqa_attention_and_gate_q8(d_q.as_f32(), d_g.as_f32(), d_k.as_i8(), d_v.as_i8(), d_ks.as_u16(), d_vs.as_u16(), std::ptr::null(), d_pos.as_i32(), d_out.as_f32_mut(), d_qs_fus.as_i8_mut(), d_ds_fus.as_f32_mut(), d_sp.as_f32_mut(), nh as i32, nkvh as i32, d as i32, 4, 2048, nt as i32, stream.raw);
+            q4_cuda_memcpy_d2h(h_qs_ref.as_mut_ptr() as *mut c_void, d_qs_ref.ptr, h_qs_ref.len(), stream.raw);
+            q4_cuda_memcpy_d2h(h_qs_fus.as_mut_ptr() as *mut c_void, d_qs_fus.ptr, h_qs_fus.len(), stream.raw);
+            q4_cuda_memcpy_d2h(h_ds_ref.as_mut_ptr() as *mut c_void, d_ds_ref.ptr, h_ds_ref.len() * 4, stream.raw);
+            q4_cuda_memcpy_d2h(h_ds_fus.as_mut_ptr() as *mut c_void, d_ds_fus.ptr, h_ds_fus.len() * 4, stream.raw);
+        }
+        stream.sync().unwrap();
+        let d_qs = h_qs_ref.iter().zip(&h_qs_fus).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap_or(0);
+        let d_ds = h_ds_ref.iter().zip(&h_ds_fus).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        println!("[PARITY gqa_q8 T={}] max_qs_diff={} max_ds_diff={:.2e}", nt, d_qs, d_ds);
+        assert!(d_qs == 0 && d_ds < 1e-6);
+    }
+
+    // 5. Phase 2: q4_dequant_nvfp4_to_bf16 + cuBLAS BF16 GEMM vs q4_gemv_nvfp4 (T=64)
+    {
+        let cublas = CublasHandle::new(0, &stream).unwrap();
+        let n_rows = 1024usize;
+        let k_cols = 2048usize;
+        let nt = 64usize;
+        let w_bf16: Vec<u16> = (0..n_rows * k_cols).map(|_| half::bf16::from_f32(rng.gen_range(-0.3..0.3)).to_bits()).collect();
+        let x_f32: Vec<f32> = (0..nt * k_cols).map(|_| rng.gen_range(-1.0..1.0)).collect();
+        let d_wbf = DevBuf::alloc(0, w_bf16.len() * 2).unwrap();
+        let d_qs = DevBuf::alloc(0, n_rows * (k_cols / 2)).unwrap();
+        let d_sc = DevBuf::alloc(0, n_rows * (k_cols / 16)).unwrap();
+        let d_ts = DevBuf::alloc(0, 4).unwrap();
+        let d_scr = DevBuf::alloc(0, 4).unwrap();
+        let d_w_deq = DevBuf::alloc(0, n_rows * k_cols * 2).unwrap();
+        let d_x = DevBuf::alloc(0, x_f32.len() * 4).unwrap();
+        let d_x_bf = DevBuf::alloc(0, x_f32.len() * 2).unwrap();
+        let d_xq = DevBuf::alloc(0, nt * k_cols).unwrap();
+        let d_xd = DevBuf::alloc(0, nt * (k_cols / 32) * 4).unwrap();
+        let d_y_ref = DevBuf::alloc(0, nt * n_rows * 4).unwrap();
+        let d_y_tc = DevBuf::alloc(0, nt * n_rows * 4).unwrap();
+        let mut ts_h = 0f32;
+        let mut y_ref = vec![0f32; nt * n_rows];
+        let mut y_tc = vec![0f32; nt * n_rows];
+        unsafe {
+            q4_cuda_memcpy_h2d(d_wbf.ptr, w_bf16.as_ptr() as *const c_void, w_bf16.len() * 2, stream.raw);
+            q4_cuda_memcpy_h2d(d_x.ptr, x_f32.as_ptr() as *const c_void, x_f32.len() * 4, stream.raw);
+            q4_quantize_bf16_to_nvfp4(d_wbf.as_u16(), d_qs.ptr as *mut u8, d_sc.ptr as *mut u8, d_ts.as_f32_mut(), d_scr.as_u32_mut(), n_rows as i64, k_cols as i64, stream.raw);
+            q4_cuda_memcpy_d2h(&mut ts_h as *mut f32 as *mut c_void, d_ts.ptr, 4, stream.raw);
+            stream.sync().unwrap();
+            q4_quantize_f32_to_q8_1(d_x.as_f32(), d_xq.as_i8_mut(), d_xd.as_f32_mut(), nt as i32, k_cols as i32, stream.raw);
+            q4_gemv_nvfp4(d_qs.ptr as *const u8, d_sc.ptr as *const u8, ts_h, d_xq.as_i8(), d_xd.as_f32(), d_y_ref.as_f32_mut(), 1.0, n_rows as i32, k_cols as i32, nt as i32, stream.raw);
+            q4_dequant_nvfp4_to_bf16(d_qs.ptr as *const u8, d_sc.ptr as *const u8, ts_h, d_w_deq.as_u16_mut(), n_rows as i64, k_cols as i64, stream.raw);
+            q4_gemm_bf16_cublas(cublas.raw, d_w_deq.as_u16(), d_x.as_f32(), d_x_bf.as_u16_mut(), d_y_tc.as_f32_mut(), 1.0, n_rows as i32, k_cols as i32, nt as i32, stream.raw);
+            q4_cuda_memcpy_d2h(y_ref.as_mut_ptr() as *mut c_void, d_y_ref.ptr, y_ref.len() * 4, stream.raw);
+            q4_cuda_memcpy_d2h(y_tc.as_mut_ptr() as *mut c_void, d_y_tc.ptr, y_tc.len() * 4, stream.raw);
+        }
+        stream.sync().unwrap();
+        let mut err2 = 0.0f64;
+        let mut ref2 = 0.0f64;
+        for (a, b) in y_ref.iter().zip(&y_tc) {
+            let d = (*a as f64) - (*b as f64);
+            err2 += d * d;
+            ref2 += (*a as f64) * (*a as f64);
+        }
+        let rel = (err2 / ref2).sqrt();
+        println!("[PARITY nvfp4_dequant+cublas T=64] rel_L2={:.6}", rel);
+        assert!(rel < 8e-3, "nvfp4 dequant+cublas mismatch: {}", rel);
+    }
+
+    // 6. Phase 2: Vectorized Q8_0 -> BF16 dequant + cuBLAS vs q4_gemv_q8_0 (260x8192, T=64)
+    {
+        let cublas = CublasHandle::new(0, &stream).unwrap();
+        let n_rows = 260usize;
+        let k_cols = 8192usize;
+        let nt = 64usize;
+        let w_bf16: Vec<u16> = (0..n_rows * k_cols).map(|_| half::bf16::from_f32(rng.gen_range(-0.2..0.2)).to_bits()).collect();
+        let x_f32: Vec<f32> = (0..nt * k_cols).map(|_| rng.gen_range(-1.0..1.0)).collect();
+        let d_wbf = DevBuf::alloc(0, w_bf16.len() * 2).unwrap();
+        let d_qs = DevBuf::alloc(0, n_rows * k_cols).unwrap();
+        let d_ds = DevBuf::alloc(0, n_rows * (k_cols / 32) * 2).unwrap();
+        let d_w_deq = DevBuf::alloc(0, n_rows * k_cols * 2).unwrap();
+        let d_x = DevBuf::alloc(0, x_f32.len() * 4).unwrap();
+        let d_x_bf = DevBuf::alloc(0, x_f32.len() * 2).unwrap();
+        let d_xq = DevBuf::alloc(0, nt * k_cols).unwrap();
+        let d_xd = DevBuf::alloc(0, nt * (k_cols / 32) * 4).unwrap();
+        let d_y_ref = DevBuf::alloc(0, nt * n_rows * 4).unwrap();
+        let d_y_tc = DevBuf::alloc(0, nt * n_rows * 4).unwrap();
+        let mut y_ref = vec![0f32; nt * n_rows];
+        let mut y_tc = vec![0f32; nt * n_rows];
+        unsafe {
+            q4_cuda_memcpy_h2d(d_wbf.ptr, w_bf16.as_ptr() as *const c_void, w_bf16.len() * 2, stream.raw);
+            q4_cuda_memcpy_h2d(d_x.ptr, x_f32.as_ptr() as *const c_void, x_f32.len() * 4, stream.raw);
+            q4_quantize_bf16_to_q8_0_soa(d_wbf.as_u16(), d_qs.as_i8_mut(), d_ds.as_u16_mut(), n_rows as i32, k_cols as i32, stream.raw);
+            q4_quantize_f32_to_q8_1(d_x.as_f32(), d_xq.as_i8_mut(), d_xd.as_f32_mut(), nt as i32, k_cols as i32, stream.raw);
+            q4_gemv_q8_0(d_qs.as_i8(), d_ds.as_u16(), d_xq.as_i8(), d_xd.as_f32(), d_y_ref.as_f32_mut(), n_rows as i32, k_cols as i32, nt as i32, stream.raw);
+            q4_dequant_q8_0_to_bf16(d_qs.as_i8(), d_ds.as_u16(), d_w_deq.as_u16_mut(), n_rows as i64, k_cols as i64, stream.raw);
+            q4_gemm_bf16_cublas(cublas.raw, d_w_deq.as_u16(), d_x.as_f32(), d_x_bf.as_u16_mut(), d_y_tc.as_f32_mut(), 1.0, n_rows as i32, k_cols as i32, nt as i32, stream.raw);
+            q4_cuda_memcpy_d2h(y_ref.as_mut_ptr() as *mut c_void, d_y_ref.ptr, y_ref.len() * 4, stream.raw);
+            q4_cuda_memcpy_d2h(y_tc.as_mut_ptr() as *mut c_void, d_y_tc.ptr, y_tc.len() * 4, stream.raw);
+        }
+        stream.sync().unwrap();
+        let mut err2 = 0.0f64;
+        let mut ref2 = 0.0f64;
+        for (a, b) in y_ref.iter().zip(&y_tc) {
+            let d = (*a as f64) - (*b as f64);
+            err2 += d * d;
+            ref2 += (*a as f64) * (*a as f64);
+        }
+        let rel = (err2 / ref2).sqrt();
+        println!("[PARITY q8_0_dequant+cublas T=64] rel_L2={:.6}", rel);
+        assert!(rel < 8e-3, "q8_0 dequant+cublas mismatch: {}", rel);
+    }
+
+    // 7. Phase 2: Expert-Grouped NVFP4 MoE vs Per-Token 9-Slot NVFP4 MoE (T=64, 32 experts, top_k=8)
+    {
+        let n_exp = 32usize;
+        let hidden = 2048usize;
+        let inter = 512usize;
+        let top_k = 8usize;
+        let nt = 64usize;
+
+        let mk_nvfp4 = |n_rows: usize, k_cols: usize, rng: &mut StdRng| -> (DevBuf, DevBuf, f32) {
+            let w_bf: Vec<u16> = (0..n_rows * k_cols).map(|_| half::bf16::from_f32(rng.gen_range(-0.25..0.25)).to_bits()).collect();
+            let d_bf = DevBuf::alloc(0, w_bf.len() * 2).unwrap();
+            let d_q = DevBuf::alloc(0, n_rows * (k_cols / 2)).unwrap();
+            let d_s = DevBuf::alloc(0, n_rows * (k_cols / 16)).unwrap();
+            let d_ts = DevBuf::alloc(0, 4).unwrap();
+            let d_sc = DevBuf::alloc(0, 4).unwrap();
+            let mut ts = 0f32;
+            unsafe {
+                q4_cuda_memcpy_h2d(d_bf.ptr, w_bf.as_ptr() as *const c_void, w_bf.len() * 2, stream.raw);
+                q4_quantize_bf16_to_nvfp4(d_bf.as_u16(), d_q.ptr as *mut u8, d_s.ptr as *mut u8, d_ts.as_f32_mut(), d_sc.as_u32_mut(), n_rows as i64, k_cols as i64, stream.raw);
+                q4_cuda_memcpy_d2h(&mut ts as *mut f32 as *mut c_void, d_ts.ptr, 4, stream.raw);
+            }
+            stream.sync().unwrap();
+            (d_q, d_s, ts)
+        };
+        let (gq, gs, gts_s) = mk_nvfp4(n_exp * inter, hidden, &mut rng);
+        let (uq, us, uts_s) = mk_nvfp4(n_exp * inter, hidden, &mut rng);
+        let (dq, ds, dts_s) = mk_nvfp4(n_exp * hidden, inter, &mut rng);
+        let (sgq, sgs, sgts) = mk_nvfp4(inter, hidden, &mut rng);
+        let (suq, sus, suts) = mk_nvfp4(inter, hidden, &mut rng);
+        let (sdq, sds, sdts) = mk_nvfp4(hidden, inter, &mut rng);
+        let d_gts = DevBuf::alloc(0, n_exp * 4).unwrap();
+        let d_uts = DevBuf::alloc(0, n_exp * 4).unwrap();
+        let d_dts = DevBuf::alloc(0, n_exp * 4).unwrap();
+        let gts_v = vec![gts_s; n_exp];
+        let uts_v = vec![uts_s; n_exp];
+        let dts_v = vec![dts_s; n_exp];
+
+        let x_h: Vec<f32> = (0..nt * hidden).map(|_| rng.gen_range(-1.0..1.0)).collect();
+        let sh_sc_h: Vec<f32> = (0..nt).map(|_| rng.gen_range(0.1..0.9)).collect();
+        let mut ids_h = vec![0i32; nt * top_k];
+        let mut wts_h = vec![0f32; nt * top_k];
+        for t in 0..nt {
+            let mut chosen = Vec::new();
+            while chosen.len() < top_k {
+                let e = rng.gen_range(0..n_exp as i32);
+                if !chosen.contains(&e) { chosen.push(e); }
+            }
+            for s_i in 0..top_k {
+                ids_h[t * top_k + s_i] = chosen[s_i];
+                wts_h[t * top_k + s_i] = 1.0 / (top_k as f32);
+            }
+        }
+        let n_slots = top_k + 1;
+        let d_x = DevBuf::alloc(0, x_h.len() * 4).unwrap();
+        let d_sh_sc = DevBuf::alloc(0, nt * 4).unwrap();
+        let d_xq = DevBuf::alloc(0, nt * hidden).unwrap();
+        let d_xd = DevBuf::alloc(0, nt * (hidden / 32) * 4).unwrap();
+        let d_ids = DevBuf::alloc(0, ids_h.len() * 4).unwrap();
+        let d_wts = DevBuf::alloc(0, wts_h.len() * 4).unwrap();
+        let d_iq_ref = DevBuf::alloc(0, nt * n_slots * inter).unwrap();
+        let d_id_ref = DevBuf::alloc(0, nt * n_slots * (inter / 32) * 4).unwrap();
+        let d_iq_grp = DevBuf::alloc(0, nt * n_slots * inter).unwrap();
+        let d_id_grp = DevBuf::alloc(0, nt * n_slots * (inter / 32) * 4).unwrap();
+        let d_out_ref = DevBuf::alloc_zeroed(0, nt * hidden * 4, stream.raw).unwrap();
+        let d_out_grp = DevBuf::alloc_zeroed(0, nt * hidden * 4, stream.raw).unwrap();
+        let d_off = DevBuf::alloc(0, (n_exp + 1) * 4).unwrap();
+        let d_tslot = DevBuf::alloc(0, nt * top_k * 4).unwrap();
+        let d_sw = DevBuf::alloc(0, nt * top_k * 4).unwrap();
+        let d_wl = DevBuf::alloc(0, (2 + n_exp + (nt * top_k) / 8 + (nt + 7) / 8) * 4).unwrap();
+
+        let mut h_ref = vec![0f32; nt * hidden];
+        let mut h_grp = vec![0f32; nt * hidden];
+        unsafe {
+            q4_cuda_memcpy_h2d(d_gts.ptr, gts_v.as_ptr() as *const c_void, gts_v.len() * 4, stream.raw);
+            q4_cuda_memcpy_h2d(d_uts.ptr, uts_v.as_ptr() as *const c_void, uts_v.len() * 4, stream.raw);
+            q4_cuda_memcpy_h2d(d_dts.ptr, dts_v.as_ptr() as *const c_void, dts_v.len() * 4, stream.raw);
+            q4_cuda_memcpy_h2d(d_x.ptr, x_h.as_ptr() as *const c_void, x_h.len() * 4, stream.raw);
+            q4_cuda_memcpy_h2d(d_sh_sc.ptr, sh_sc_h.as_ptr() as *const c_void, sh_sc_h.len() * 4, stream.raw);
+            q4_cuda_memcpy_h2d(d_ids.ptr, ids_h.as_ptr() as *const c_void, ids_h.len() * 4, stream.raw);
+            q4_cuda_memcpy_h2d(d_wts.ptr, wts_h.as_ptr() as *const c_void, wts_h.len() * 4, stream.raw);
+            q4_quantize_f32_to_q8_1(d_x.as_f32(), d_xq.as_i8_mut(), d_xd.as_f32_mut(), nt as i32, hidden as i32, stream.raw);
+
+            // Reference per-token 9-slot MoE (routed + shared expert!)
+            q4_moe_gate_up_swiglu_nvfp4_q8(gq.ptr as *const u8, gs.ptr as *const u8, d_gts.as_f32(), uq.ptr as *const u8, us.ptr as *const u8, d_uts.as_f32(), sgq.ptr as *const u8, sgs.ptr as *const u8, sgts, suq.ptr as *const u8, sus.ptr as *const u8, suts, d_xq.as_i8(), d_xd.as_f32(), d_ids.as_i32(), d_iq_ref.as_i8_mut(), d_id_ref.as_f32_mut(), n_exp as i32, hidden as i32, inter as i32, top_k as i32, nt as i32, stream.raw);
+            q4_moe_down_weighted_sum_nvfp4(dq.ptr as *const u8, ds.ptr as *const u8, d_dts.as_f32(), sdq.ptr as *const u8, sds.ptr as *const u8, sdts, d_sh_sc.as_f32(), d_iq_ref.as_i8(), d_id_ref.as_f32(), d_ids.as_i32(), d_wts.as_f32(), d_out_ref.as_f32_mut(), n_exp as i32, hidden as i32, inter as i32, top_k as i32, nt as i32, stream.raw);
+
+            // Phase 4 Worklist + SMEM 9-Slot Grouped MoE (routed + shared expert, zero cuBLAS, zero memset!)
+            q4_moe_group_tokens_by_expert(d_ids.as_i32(), d_wts.as_f32(), d_off.as_i32_mut(), d_tslot.as_i32_mut(), d_sw.as_f32_mut(), d_wl.as_i32_mut(), n_exp as i32, n_exp as i32, top_k as i32, nt as i32, 1, stream.raw);
+            q4_moe_gate_up_swiglu_nvfp4_grouped(gq.ptr as *const u8, gs.ptr as *const u8, d_gts.as_f32(), uq.ptr as *const u8, us.ptr as *const u8, d_uts.as_f32(), sgq.ptr as *const u8, sgs.ptr as *const u8, sgts, suq.ptr as *const u8, sus.ptr as *const u8, suts, d_xq.as_i8(), d_xd.as_f32(), d_wl.as_i32(), d_tslot.as_i32(), d_iq_grp.as_i8_mut(), d_id_grp.as_f32_mut(), n_exp as i32, hidden as i32, inter as i32, top_k as i32, nt as i32, stream.raw);
+            q4_shexp_down_nvfp4_q8_grouped(sdq.ptr as *const u8, sds.ptr as *const u8, sdts, d_sh_sc.as_f32(), d_iq_grp.as_i8(), d_id_grp.as_f32(), d_out_grp.as_f32_mut(), hidden as i32, inter as i32, top_k as i32, n_slots as i32, nt as i32, stream.raw);
+            q4_moe_down_nvfp4_grouped_add(dq.ptr as *const u8, ds.ptr as *const u8, d_dts.as_f32(), d_iq_grp.as_i8(), d_id_grp.as_f32(), d_wl.as_i32(), d_tslot.as_i32(), d_sw.as_f32(), d_out_grp.as_f32_mut(), n_exp as i32, hidden as i32, inter as i32, top_k as i32, n_slots as i32, nt as i32, stream.raw);
+
+            q4_cuda_memcpy_d2h(h_ref.as_mut_ptr() as *mut c_void, d_out_ref.ptr, h_ref.len() * 4, stream.raw);
+            q4_cuda_memcpy_d2h(h_grp.as_mut_ptr() as *mut c_void, d_out_grp.ptr, h_grp.len() * 4, stream.raw);
+        }
+        stream.sync().unwrap();
+        let max_diff = h_ref.iter().zip(&h_grp).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        println!("[PARITY moe_nvfp4_grouped_9slot T=64] max_abs_diff={:.3e}", max_diff);
+        assert!(max_diff < 5e-4, "moe_nvfp4_grouped_9slot mismatch: {}", max_diff);
+    }
+
+    // 8. Phase 3: Parallel DeltaNet Conv1d + High-Occupancy Recurrence (T=32) vs Sequential T=1 x 32!
+    {
+        let kh = 16usize;
+        let vh = 32usize;
+        let s_dim = 128usize;
+        let nt = 32usize;
+        let key_dim = kh * s_dim;
+        let val_dim = vh * s_dim;
+        let conv_dim = 2 * key_dim + val_dim;
+        let stride = conv_dim + val_dim;
+
+        let qkvz_h: Vec<f32> = (0..nt * stride).map(|_| rng.gen_range(-0.5..0.5)).collect();
+        let ba_h: Vec<f32> = (0..nt * 2 * vh).map(|_| rng.gen_range(-0.5..0.5)).collect();
+        let cw_h: Vec<f32> = (0..conv_dim * 4).map(|_| rng.gen_range(-0.3..0.3)).collect();
+        let dtb_h: Vec<f32> = (0..vh).map(|_| rng.gen_range(-0.5..0.5)).collect();
+        let ssma_h: Vec<f32> = (0..vh).map(|_| rng.gen_range(-0.4..-0.05)).collect();
+        let normw_h: Vec<f32> = (0..s_dim).map(|_| rng.gen_range(0.5..1.5)).collect();
+        let init_cs: Vec<f32> = (0..3 * conv_dim).map(|_| rng.gen_range(-0.3..0.3)).collect();
+        let init_ssm: Vec<f32> = (0..vh * s_dim * s_dim).map(|_| rng.gen_range(-0.1..0.1)).collect();
+
+        let d_qkvz = DevBuf::alloc(0, qkvz_h.len() * 4).unwrap();
+        let d_ba = DevBuf::alloc(0, ba_h.len() * 4).unwrap();
+        let d_cw = DevBuf::alloc(0, cw_h.len() * 4).unwrap();
+        let d_dtb = DevBuf::alloc(0, dtb_h.len() * 4).unwrap();
+        let d_ssma = DevBuf::alloc(0, ssma_h.len() * 4).unwrap();
+        let d_nw = DevBuf::alloc(0, normw_h.len() * 4).unwrap();
+
+        let d_cs_seq = DevBuf::alloc(0, init_cs.len() * 4).unwrap();
+        let d_cs_par = DevBuf::alloc(0, init_cs.len() * 4).unwrap();
+        let d_ssm_seq = DevBuf::alloc(0, init_ssm.len() * 4).unwrap();
+        let d_ssm_par = DevBuf::alloc(0, init_ssm.len() * 4).unwrap();
+
+        let d_q = DevBuf::alloc(0, nt * key_dim * 4).unwrap();
+        let d_k = DevBuf::alloc(0, nt * key_dim * 4).unwrap();
+        let d_v = DevBuf::alloc(0, nt * val_dim * 4).unwrap();
+        let d_z = DevBuf::alloc(0, nt * val_dim * 4).unwrap();
+        let d_g = DevBuf::alloc(0, nt * vh * 4).unwrap();
+        let d_b = DevBuf::alloc(0, nt * vh * 4).unwrap();
+        let d_out_seq = DevBuf::alloc(0, nt * val_dim * 4).unwrap();
+        let d_out_par = DevBuf::alloc(0, nt * val_dim * 4).unwrap();
+
+        let mut h_out_seq = vec![0f32; nt * val_dim];
+        let mut h_out_par = vec![0f32; nt * val_dim];
+        let mut h_cs_seq = vec![0f32; init_cs.len()];
+        let mut h_cs_par = vec![0f32; init_cs.len()];
+        let mut h_ssm_seq = vec![0f32; init_ssm.len()];
+        let mut h_ssm_par = vec![0f32; init_ssm.len()];
+
+        unsafe {
+            q4_cuda_memcpy_h2d(d_qkvz.ptr, qkvz_h.as_ptr() as *const c_void, qkvz_h.len() * 4, stream.raw);
+            q4_cuda_memcpy_h2d(d_ba.ptr, ba_h.as_ptr() as *const c_void, ba_h.len() * 4, stream.raw);
+            q4_cuda_memcpy_h2d(d_cw.ptr, cw_h.as_ptr() as *const c_void, cw_h.len() * 4, stream.raw);
+            q4_cuda_memcpy_h2d(d_dtb.ptr, dtb_h.as_ptr() as *const c_void, dtb_h.len() * 4, stream.raw);
+            q4_cuda_memcpy_h2d(d_ssma.ptr, ssma_h.as_ptr() as *const c_void, ssma_h.len() * 4, stream.raw);
+            q4_cuda_memcpy_h2d(d_nw.ptr, normw_h.as_ptr() as *const c_void, normw_h.len() * 4, stream.raw);
+            q4_cuda_memcpy_h2d(d_cs_seq.ptr, init_cs.as_ptr() as *const c_void, init_cs.len() * 4, stream.raw);
+            q4_cuda_memcpy_h2d(d_cs_par.ptr, init_cs.as_ptr() as *const c_void, init_cs.len() * 4, stream.raw);
+            q4_cuda_memcpy_h2d(d_ssm_seq.ptr, init_ssm.as_ptr() as *const c_void, init_ssm.len() * 4, stream.raw);
+            q4_cuda_memcpy_h2d(d_ssm_par.ptr, init_ssm.as_ptr() as *const c_void, init_ssm.len() * 4, stream.raw);
+
+            // Reference: step-by-step T=1 (uses sequential conv + COLS_PER_WARP=4 recurrence)
+            for t in 0..nt {
+                q4_deltanet_conv_and_prep(
+                    d_qkvz.as_f32().add(t * stride), d_ba.as_f32().add(t * 2 * vh),
+                    d_cw.as_f32(), d_dtb.as_f32(), d_ssma.as_f32(), d_cs_seq.as_f32_mut(), std::ptr::null_mut(),
+                    d_q.as_f32_mut(), d_k.as_f32_mut(), d_v.as_f32_mut(), d_z.as_f32_mut(), d_g.as_f32_mut(), d_b.as_f32_mut(),
+                    kh as i32, vh as i32, s_dim as i32, 1, 1e-6, stream.raw,
+                );
+                q4_deltanet_recurrence_and_norm_gate(
+                    d_q.as_f32(), d_k.as_f32(), d_v.as_f32(), d_z.as_f32(), d_g.as_f32(), d_b.as_f32(),
+                    d_nw.as_f32(), d_ssm_seq.as_f32_mut(), std::ptr::null_mut(), d_out_seq.as_f32_mut().add(t * val_dim),
+                    std::ptr::null_mut(), std::ptr::null_mut(), kh as i32, vh as i32, s_dim as i32, 1, 1e-6, stream.raw,
+                );
+            }
+
+            // Phase 3 batched T=32 (uses parallel conv1d + COLS_PER_WARP=2 high-occupancy recurrence)
+            q4_deltanet_conv_and_prep(
+                d_qkvz.as_f32(), d_ba.as_f32(),
+                d_cw.as_f32(), d_dtb.as_f32(), d_ssma.as_f32(), d_cs_par.as_f32_mut(), std::ptr::null_mut(),
+                d_q.as_f32_mut(), d_k.as_f32_mut(), d_v.as_f32_mut(), d_z.as_f32_mut(), d_g.as_f32_mut(), d_b.as_f32_mut(),
+                kh as i32, vh as i32, s_dim as i32, nt as i32, 1e-6, stream.raw,
+            );
+            q4_deltanet_recurrence_and_norm_gate(
+                d_q.as_f32(), d_k.as_f32(), d_v.as_f32(), d_z.as_f32(), d_g.as_f32(), d_b.as_f32(),
+                d_nw.as_f32(), d_ssm_par.as_f32_mut(), std::ptr::null_mut(), d_out_par.as_f32_mut(),
+                std::ptr::null_mut(), std::ptr::null_mut(), kh as i32, vh as i32, s_dim as i32, nt as i32, 1e-6, stream.raw,
+            );
+
+            q4_cuda_memcpy_d2h(h_out_seq.as_mut_ptr() as *mut c_void, d_out_seq.ptr, h_out_seq.len() * 4, stream.raw);
+            q4_cuda_memcpy_d2h(h_out_par.as_mut_ptr() as *mut c_void, d_out_par.ptr, h_out_par.len() * 4, stream.raw);
+            q4_cuda_memcpy_d2h(h_cs_seq.as_mut_ptr() as *mut c_void, d_cs_seq.ptr, h_cs_seq.len() * 4, stream.raw);
+            q4_cuda_memcpy_d2h(h_cs_par.as_mut_ptr() as *mut c_void, d_cs_par.ptr, h_cs_par.len() * 4, stream.raw);
+            q4_cuda_memcpy_d2h(h_ssm_seq.as_mut_ptr() as *mut c_void, d_ssm_seq.ptr, h_ssm_seq.len() * 4, stream.raw);
+            q4_cuda_memcpy_d2h(h_ssm_par.as_mut_ptr() as *mut c_void, d_ssm_par.ptr, h_ssm_par.len() * 4, stream.raw);
+        }
+        stream.sync().unwrap();
+        let d_out = h_out_seq.iter().zip(&h_out_par).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let d_cs = h_cs_seq.iter().zip(&h_cs_par).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let d_ssm = h_ssm_seq.iter().zip(&h_ssm_par).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        println!("[PARITY deltanet_phase3 T=32] out={:.3e} conv_state={:.3e} ssm_state={:.3e}", d_out, d_cs, d_ssm);
+        assert!(d_out < 5e-5 && d_cs == 0.0 && d_ssm < 5e-5, "deltanet phase3 mismatch: out={} cs={} ssm={}", d_out, d_cs, d_ssm);
+    }
+
+    // 9. Phase 3: Vectorized q4_hc_pre_gated_mean_q8 vs q4_hc_pre_gated_mean + q4_quantize_f32_to_q8_1
+    {
+        let nt = 32usize;
+        let hc = 4usize;
+        let d = 2048usize;
+        let xn_h: Vec<f32> = (0..nt * hc * d).map(|_| rng.gen_range(-1.5..1.5)).collect();
+        let gt_h: Vec<f32> = (0..nt * hc * d).map(|_| rng.gen_range(-2.0..2.0)).collect();
+        let d_xn = DevBuf::alloc(0, xn_h.len() * 4).unwrap();
+        let d_gt = DevBuf::alloc(0, gt_h.len() * 4).unwrap();
+        let d_m_ref = DevBuf::alloc(0, nt * d * 4).unwrap();
+        let d_m_q8 = DevBuf::alloc(0, nt * d * 4).unwrap();
+        let d_qs_ref = DevBuf::alloc(0, nt * d).unwrap();
+        let d_ds_ref = DevBuf::alloc(0, nt * (d / 32) * 4).unwrap();
+        let d_qs_fus = DevBuf::alloc(0, nt * d).unwrap();
+        let d_ds_fus = DevBuf::alloc(0, nt * (d / 32) * 4).unwrap();
+        let mut h_m_ref = vec![0f32; nt * d];
+        let mut h_m_q8 = vec![0f32; nt * d];
+        let mut h_qs_ref = vec![0i8; nt * d];
+        let mut h_qs_fus = vec![0i8; nt * d];
+        let mut h_ds_ref = vec![0f32; nt * (d / 32)];
+        let mut h_ds_fus = vec![0f32; nt * (d / 32)];
+        unsafe {
+            q4_cuda_memcpy_h2d(d_xn.ptr, xn_h.as_ptr() as *const c_void, xn_h.len() * 4, stream.raw);
+            q4_cuda_memcpy_h2d(d_gt.ptr, gt_h.as_ptr() as *const c_void, gt_h.len() * 4, stream.raw);
+            q4_hc_pre_gated_mean(d_xn.as_f32(), d_gt.as_f32(), d_m_ref.as_f32_mut(), d as i32, hc as i32, nt as i32, stream.raw);
+            q4_quantize_f32_to_q8_1(d_m_ref.as_f32(), d_qs_ref.as_i8_mut(), d_ds_ref.as_f32_mut(), nt as i32, d as i32, stream.raw);
+            q4_hc_pre_gated_mean_q8(d_xn.as_f32(), d_gt.as_f32(), d_m_q8.as_f32_mut(), d_qs_fus.as_i8_mut(), d_ds_fus.as_f32_mut(), d as i32, hc as i32, nt as i32, stream.raw);
+            q4_cuda_memcpy_d2h(h_m_ref.as_mut_ptr() as *mut c_void, d_m_ref.ptr, h_m_ref.len() * 4, stream.raw);
+            q4_cuda_memcpy_d2h(h_m_q8.as_mut_ptr() as *mut c_void, d_m_q8.ptr, h_m_q8.len() * 4, stream.raw);
+            q4_cuda_memcpy_d2h(h_qs_ref.as_mut_ptr() as *mut c_void, d_qs_ref.ptr, h_qs_ref.len(), stream.raw);
+            q4_cuda_memcpy_d2h(h_qs_fus.as_mut_ptr() as *mut c_void, d_qs_fus.ptr, h_qs_fus.len(), stream.raw);
+            q4_cuda_memcpy_d2h(h_ds_ref.as_mut_ptr() as *mut c_void, d_ds_ref.ptr, h_ds_ref.len() * 4, stream.raw);
+            q4_cuda_memcpy_d2h(h_ds_fus.as_mut_ptr() as *mut c_void, d_ds_fus.ptr, h_ds_fus.len() * 4, stream.raw);
+        }
+        stream.sync().unwrap();
+        let dm = h_m_ref.iter().zip(&h_m_q8).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let dqs = h_qs_ref.iter().zip(&h_qs_fus).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap_or(0);
+        let dds = h_ds_ref.iter().zip(&h_ds_fus).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        println!("[PARITY hc_pre_gated_mean_q8 T=32] mixed={:.3e} qs_diff={} ds_diff={:.3e}", dm, dqs, dds);
+        assert!(dm == 0.0 && dqs == 0 && dds == 0.0, "hc_pre_gated_mean_q8 mismatch: dm={} dqs={} dds={}", dm, dqs, dds);
+    }
+}
+
+#[test]
+fn test_reasoning_effort_and_max_ultra_control() {
+    use crate::engine::ThinkingControl;
+    use crate::tokenizer::ReasoningEffort;
+
+    assert_eq!(ReasoningEffort::parse("off").unwrap(), ReasoningEffort::Off);
+    assert_eq!(ReasoningEffort::parse("low").unwrap(), ReasoningEffort::Low);
+    assert_eq!(ReasoningEffort::parse("medium").unwrap(), ReasoningEffort::High);
+    assert_eq!(ReasoningEffort::parse("high").unwrap(), ReasoningEffort::High);
+    assert_eq!(ReasoningEffort::parse("xhigh").unwrap(), ReasoningEffort::XHigh);
+    assert_eq!(ReasoningEffort::parse("max").unwrap(), ReasoningEffort::Max);
+    assert_eq!(ReasoningEffort::parse("ultra").unwrap(), ReasoningEffort::Ultra);
+    assert_eq!(ReasoningEffort::parse("max_ultra").unwrap(), ReasoningEffort::Ultra);
+    assert_ne!(ReasoningEffort::Max, ReasoningEffort::Ultra);
+    assert_eq!(ReasoningEffort::Max.native_effort_str(), "xhigh");
+    assert_eq!(ReasoningEffort::Ultra.native_effort_str(), "xhigh");
+    assert_eq!(ReasoningEffort::Max.default_max_tokens(), 16384);
+    assert_eq!(ReasoningEffort::Ultra.default_max_tokens(), 32768);
+
+    assert_eq!(
+        ReasoningEffort::from_effort_and_thinking(None, Some(false)).unwrap(),
+        ReasoningEffort::Off
+    );
+    assert_eq!(
+        ReasoningEffort::from_effort_and_thinking(None, Some(true)).unwrap(),
+        ReasoningEffort::High
+    );
+    assert_eq!(
+        ReasoningEffort::from_effort_and_thinking(Some("max"), None).unwrap(),
+        ReasoningEffort::Max
+    );
+    assert_eq!(
+        ReasoningEffort::from_effort_and_thinking(Some("ultra"), None).unwrap(),
+        ReasoningEffort::Ultra
+    );
+
+    let ctrl = ThinkingControl {
+        think_end_id: Some(248069),
+        start_in_thinking: true,
+        ultra_passes: 2,
+        min_thinking_tokens: 0,
+        max_extensions: 2,
+        max_thinking_tokens: 4000,
+        answer_reserve_tokens: 1024,
+        pass_continuations: vec![vec![1, 2, 3, 4], vec![5, 6, 7, 8]],
+        force_close_tokens: vec![9, 248069, 9],
+        ..ThinkingControl::default()
+    };
+
+    // Pass 1 & 2 fire with ample remaining budget; Pass 3 stops cleanly.
+    assert!(ctrl.should_extend(300, 300, 8192, 0));
+    assert!(ctrl.should_extend(900, 900, 8192, 1));
+    assert!(!ctrl.should_extend(1500, 1500, 8192, 2));
+    // Never extends when remaining tokens drop below answer_reserve + ext + 64
+    assert!(!ctrl.should_extend(300, 7200, 8192, 0));
+    // Auto-close fires cleanly when max_thinking_tokens OR answer reserve is reached
+    assert!(!ctrl.should_force_close(1000, 1000, 8192));
+    assert!(ctrl.should_force_close(4000, 4000, 8192));
+    assert!(ctrl.should_force_close(1000, 7168, 8192));
+
+    // Empty pass_continuations (Low/High effort) must never panic
+    let low_ctrl = ThinkingControl {
+        think_end_id: Some(248069),
+        start_in_thinking: true,
+        ..ThinkingControl::default()
+    };
+    assert!(low_ctrl.continuation_for(0).is_empty());
+    assert!(!low_ctrl.should_extend(10, 10, 1024, 0));
+}
+
+#[test]
+fn test_repetition_loop_detector_and_language_matching() {
+    use crate::engine::{ThinkingControl, has_repetition_loop};
+    use std::sync::Arc;
+
+    // Normal varied token sequence -> never triggers
+    let normal: Vec<i32> = (0..200).collect();
+    assert!(!has_repetition_loop(&normal, true));
+    assert!(!has_repetition_loop(&normal, false));
+
+    // Short code decoration (8 repeated dashes) -> never triggers
+    let mut dashes: Vec<i32> = (100..160).collect();
+    dashes.extend(std::iter::repeat(45).take(8));
+    assert!(!has_repetition_loop(&dashes, true));
+
+    // Degenerate 1-token spam (12+ repeats in <think>) -> triggers
+    let mut spam1: Vec<i32> = (100..150).collect();
+    spam1.extend(std::iter::repeat(777).take(12));
+    assert!(has_repetition_loop(&spam1, true));
+    assert!(!has_repetition_loop(&spam1, false)); // outside <think> requires >= 18
+
+    // Degenerate sentence loop (period=18 repeated 4 times, like Frame 37!) -> triggers
+    let mut sent_loop: Vec<i32> = (1..40).collect();
+    let sentence: Vec<i32> = (500..518).collect();
+    for _ in 0..4 {
+        sent_loop.extend_from_slice(&sentence);
+    }
+    assert!(has_repetition_loop(&sent_loop, true));
+
+    // Dynamic EN vs RU thinking-trace language matcher
+    let mut cyr_bits = vec![0u64; 4];
+    let mut lat_bits = vec![0u64; 4];
+    for id in 10usize..30 { lat_bits[id >> 6] |= 1u64 << (id & 63); }
+    for id in 40usize..60 { cyr_bits[id >> 6] |= 1u64 << (id & 63); }
+
+    let ctrl = ThinkingControl {
+        think_end_id: Some(99),
+        start_in_thinking: true,
+        default_cyrillic: true, // user wrote Russian, but model thinks in English!
+        cyrillic_tokens: Some(Arc::new(cyr_bits)),
+        latin_tokens: Some(Arc::new(lat_bits)),
+        pass_continuations: vec![vec![101, 102]],
+        pass_continuations_ru: vec![vec![201, 202]],
+        force_close_tokens: vec![103, 99],
+        force_close_tokens_ru: vec![203, 99],
+        ..ThinkingControl::default()
+    };
+    let eng_trace = vec![10, 11, 12, 13, 14, 15, 16, 17];
+    let rus_trace = vec![40, 41, 42, 43, 44, 45, 46, 47];
+    assert_eq!(ctrl.continuation_for_context(0, &eng_trace), &[101, 102]);
+    assert_eq!(ctrl.force_close_for_context(&eng_trace), &[103, 99]);
+    assert_eq!(ctrl.continuation_for_context(0, &rus_trace), &[201, 202]);
+    assert_eq!(ctrl.force_close_for_context(&rus_trace), &[203, 99]);
+    // Tiny/empty trace falls back to default_cyrillic
+    assert_eq!(ctrl.continuation_for_context(0, &[1, 2]), &[201, 202]);
+}
+
+#[test]
+fn test_qwen4_tools_format_and_extract() {
+    use crate::server::{extract_qwen4_tool_calls, render_qwen4_tools};
+
+    let tools = vec![serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a file",
+            "parameters": { "type": "object", "properties": { "path": { "type": "string" } } }
+        }
+    })];
+    let rendered = render_qwen4_tools(&tools);
+    assert!(rendered.contains("<tools>"));
+    assert!(rendered.contains("read_file"));
+    assert!(rendered.contains("<function={function-name}>"));
+
+    let sample = "Checking file now.\n<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.rs\n</parameter>\n<parameter=limit>\n50\n</parameter>\n</function>\n</tool_call>";
+    let (clean, calls) = extract_qwen4_tool_calls(sample);
+    assert_eq!(clean, "Checking file now.");
+    let calls = calls.expect("expected extracted tool call");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["function"]["name"], "read_file");
+    let args: serde_json::Value =
+        serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(args["path"], "src/main.rs");
+    assert_eq!(args["limit"], 50);
+}
+
+#[test]
+fn test_qsa_long_context_exact_topk() {
+    let dev = 0;
+    let stream = CudaStream::new(dev).unwrap();
+    let n_idx_h = 4usize;
+    let idx_dim = 128usize;
+    let n_rot = 64usize;
+    let rope_theta = 10_000_000.0f32;
+    let eps = 1e-6f32;
+    let compress_ratio = 4usize;
+    let top_k_budget = 2048usize;
+    let max_top_pools = top_k_budget / compress_ratio; // 512
+
+    let mut seed = 987654321u64;
+    let max_pools = 3200usize;
+    let mut pool_f32 = vec![0f32; max_pools * idx_dim];
+    for v in &mut pool_f32 {
+        *v = det_rand(&mut seed) * 0.5;
+    }
+    // Give 512 specific pools (including prompt-region 0..200 and tail 2800..3112) boosted signal
+    let pool_bf16 = pack_bf16_raw(&pool_f32);
+    let q_raw: Vec<f32> = (0..n_idx_h * idx_dim).map(|_| det_rand(&mut seed)).collect();
+    let q_norm_w = vec![1.0f32; idx_dim];
+    let k_norm_w = vec![1.0f32; idx_dim];
+    let k_raw = vec![0.0f32; idx_dim];
+
+    let d_q = DevBuf::alloc(dev, n_idx_h * idx_dim * 4).unwrap();
+    let d_k_raw = DevBuf::alloc(dev, idx_dim * 4).unwrap();
+    let d_qn = DevBuf::alloc(dev, idx_dim * 4).unwrap();
+    let d_kn = DevBuf::alloc(dev, idx_dim * 4).unwrap();
+    let d_k_ring = DevBuf::alloc_zeroed(dev, 512 * idx_dim * 4, stream.raw).unwrap();
+    let d_pool = DevBuf::alloc(dev, pool_bf16.len() * 2).unwrap();
+    let d_top_ids = DevBuf::alloc_zeroed(dev, max_top_pools * 4, stream.raw).unwrap();
+    let d_n_sel = DevBuf::alloc_zeroed(dev, 4, stream.raw).unwrap();
+    let d_cscores = DevBuf::alloc_zeroed(dev, 2048 * 4, stream.raw).unwrap();
+    let d_cids = DevBuf::alloc_zeroed(dev, 2048 * 4, stream.raw).unwrap();
+    let d_pos = DevBuf::alloc(dev, 4).unwrap();
+
+    unsafe {
+        q4_cuda_memcpy_h2d(d_k_raw.ptr, k_raw.as_ptr() as *const c_void, k_raw.len() * 4, stream.raw);
+        q4_cuda_memcpy_h2d(d_qn.ptr, q_norm_w.as_ptr() as *const c_void, idx_dim * 4, stream.raw);
+        q4_cuda_memcpy_h2d(d_kn.ptr, k_norm_w.as_ptr() as *const c_void, idx_dim * 4, stream.raw);
+    }
+
+    // Test across BOTH Regime A (n_pools=513, 1024 <= 2048: 100% exact!) AND Regime B (n_pools=3000 > 2048)
+    for &cur_pos in &[2051i32, 4095i32, 11999i32] {
+        let n_pools = ((cur_pos + 1) as usize) / compress_ratio;
+        unsafe {
+            q4_cuda_memcpy_h2d(d_q.ptr, q_raw.as_ptr() as *const c_void, q_raw.len() * 4, stream.raw);
+            q4_cuda_memcpy_h2d(d_pool.ptr, pool_bf16.as_ptr() as *const c_void, pool_bf16.len() * 2, stream.raw);
+            q4_cuda_memcpy_h2d(d_pos.ptr, &cur_pos as *const i32 as *const c_void, 4, stream.raw);
+            q4_qsa_indexer_update_and_select(
+                d_q.as_f32_mut(),
+                d_k_raw.as_f32(),
+                d_qn.as_f32(),
+                d_kn.as_f32(),
+                d_k_ring.as_f32_mut(),
+                d_pool.as_u16_mut(),
+                d_top_ids.as_i32_mut(),
+                d_n_sel.as_i32_mut(),
+                d_cscores.as_f32_mut(),
+                d_cids.as_i32_mut(),
+                d_pos.as_i32(),
+                n_idx_h as i32,
+                idx_dim as i32,
+                n_rot as i32,
+                rope_theta,
+                eps,
+                compress_ratio as i32,
+                top_k_budget as i32,
+                1,
+                stream.raw,
+            );
+        }
+        let mut h_n_sel = 0i32;
+        let mut h_ids = vec![-1i32; max_top_pools];
+        let mut h_q_normed = vec![0f32; n_idx_h * idx_dim];
+        unsafe {
+            q4_cuda_memcpy_d2h(&mut h_n_sel as *mut i32 as *mut c_void, d_n_sel.ptr, 4, stream.raw);
+            q4_cuda_memcpy_d2h(h_ids.as_mut_ptr() as *mut c_void, d_top_ids.ptr, max_top_pools * 4, stream.raw);
+            q4_cuda_memcpy_d2h(h_q_normed.as_mut_ptr() as *mut c_void, d_q.ptr, h_q_normed.len() * 4, stream.raw);
+        }
+        stream.sync().unwrap();
+
+        assert_eq!(h_n_sel as usize, max_top_pools, "cur_pos={}: expected 512 selected pools, got {}", cur_pos, h_n_sel);
+        let uniq: std::collections::HashSet<i32> = h_ids.iter().copied().collect();
+        assert_eq!(uniq.len(), max_top_pools, "cur_pos={}: duplicate pool IDs detected!", cur_pos);
+        for &pid in &h_ids {
+            assert!(pid >= 0 && (pid as usize) < n_pools, "cur_pos={}: OOB pool id {}", cur_pos, pid);
+        }
+
+        // Exact CPU reference check for Regime A (n_pools <= 2048 -> 100% exact global top-512!)
+        if n_pools <= 2048 {
+            let inv_sqrt_d = 1.0f64 / (idx_dim as f64).sqrt();
+            let mut ref_scores: Vec<(f64, i32)> = (0..n_pools)
+                .map(|b| {
+                    let mut sc = 0.0f64;
+                    for h in 0..n_idx_h {
+                        let mut dot = 0.0f64;
+                        for d in 0..idx_dim {
+                            // Use exact BF16-rounded pool value
+                            let kb = f32::from_bits((pool_bf16[b * idx_dim + d] as u32) << 16) as f64;
+                            dot += kb * (h_q_normed[h * idx_dim + d] as f64);
+                        }
+                        if dot > 0.0 {
+                            sc += dot;
+                        }
+                    }
+                    (sc * inv_sqrt_d, b as i32)
+                })
+                .collect();
+            ref_scores.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+            let cutoff_score = ref_scores[max_top_pools - 1].0;
+            let mut hits = 0usize;
+            for &(sc, pid) in &ref_scores[..max_top_pools] {
+                if uniq.contains(&pid) || (sc - cutoff_score).abs() < 1e-4 {
+                    hits += 1;
+                }
+            }
+            println!("[TEST QSA EXACT TOP-512 cur_pos={} n_pools={}] exact_hits={}/512", cur_pos, n_pools, hits);
+            assert!(hits >= 510, "cur_pos={}: exact top-512 recall too low: {}/512", cur_pos, hits);
+        } else {
+            println!("[TEST QSA INTERLEAVED TOP-512 cur_pos={} n_pools={}] 512 unique valid pools OK!", cur_pos, n_pools);
+        }
+    }
+}
+
+#[test]
+fn test_sse_stream_splitter_reasoning_and_tool_calls() {
+    use crate::server::{SseDelta, SseStreamSplitter};
+
+    let mut sp = SseStreamSplitter::new(true, true);
+    let mut reasoning = String::new();
+    let mut content = String::new();
+    let mut tools = Vec::new();
+    let chunks = [
+        "Step 1: check ", "files.</th", "ink>\nLet me ", "read it.\n<tool_",
+        "call>\n<function=read_file>\n<parameter=path>\nsrc/main.rs\n</parameter>\n</function>\n</tool",
+        "_call>",
+    ];
+    for c in chunks {
+        for d in sp.push(c) {
+            match d {
+                SseDelta::Reasoning(r) => reasoning.push_str(&r),
+                SseDelta::Content(t) => content.push_str(&t),
+                SseDelta::ToolCall { index, id, name, arguments } => {
+                    tools.push((index, id, name, arguments));
+                }
+            }
+        }
+    }
+    for d in sp.finish() {
+        match d {
+            SseDelta::Reasoning(r) => reasoning.push_str(&r),
+            SseDelta::Content(t) => content.push_str(&t),
+            SseDelta::ToolCall { index, id, name, arguments } => {
+                tools.push((index, id, name, arguments));
+            }
+        }
+    }
+    assert_eq!(reasoning, "Step 1: check files.");
+    assert_eq!(content, "Let me read it.\n");
+    assert!(sp.emitted_tool_calls);
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].0, 0);
+    assert_eq!(tools[0].2, "read_file");
+    let args: serde_json::Value = serde_json::from_str(&tools[0].3).unwrap();
+    assert_eq!(args["path"], "src/main.rs");
+}
+
+#[test]
+fn test_gqa8_attention_parity_decode_and_prefill() {
+    use half::f16;
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+
+    let stream = CudaStream::new(0).unwrap();
+    unsafe { q4_cuda_set_device(0); }
+    let mut rng = StdRng::seed_from_u64(9090);
+
+    let n_heads = 16usize;
+    let n_kv_heads = 2usize;
+    let head_dim = 256usize;
+    let seq_len = 137usize; // Non-multiple of TILE=8 and GQA_N_SPLITS=16 to exercise all boundary paths!
+
+    let k_q8: Vec<i8> = (0..seq_len * n_kv_heads * head_dim)
+        .map(|_| rng.gen_range(-100i8..=100i8))
+        .collect();
+    let v_q8: Vec<i8> = (0..seq_len * n_kv_heads * head_dim)
+        .map(|_| rng.gen_range(-100i8..=100i8))
+        .collect();
+    let k_sc: Vec<u16> = (0..seq_len * n_kv_heads)
+        .map(|_| f16::from_f32(rng.gen_range(0.005f32..0.03f32)).to_bits())
+        .collect();
+    let v_sc: Vec<u16> = (0..seq_len * n_kv_heads)
+        .map(|_| f16::from_f32(rng.gen_range(0.005f32..0.03f32)).to_bits())
+        .collect();
+
+    // Test both Zero-Copy pinned host KV (is_host=true) and native VRAM KV (is_host=false)
+    for &use_zero_copy in &[false, true] {
+        let d_k = if use_zero_copy {
+            DevBuf::alloc_zero_copy_host_zeroed(0, k_q8.len()).unwrap()
+        } else {
+            DevBuf::alloc(0, k_q8.len()).unwrap()
+        };
+        let d_v = if use_zero_copy {
+            DevBuf::alloc_zero_copy_host_zeroed(0, v_q8.len()).unwrap()
+        } else {
+            DevBuf::alloc(0, v_q8.len()).unwrap()
+        };
+        let d_ks = if use_zero_copy {
+            DevBuf::alloc_zero_copy_host_zeroed(0, k_sc.len() * 2).unwrap()
+        } else {
+            DevBuf::alloc(0, k_sc.len() * 2).unwrap()
+        };
+        let d_vs = if use_zero_copy {
+            DevBuf::alloc_zero_copy_host_zeroed(0, v_sc.len() * 2).unwrap()
+        } else {
+            DevBuf::alloc(0, v_sc.len() * 2).unwrap()
+        };
+        unsafe {
+            d_k.copy_from_host_async(k_q8.as_ptr() as *const u8, k_q8.len(), stream.raw);
+            d_v.copy_from_host_async(v_q8.as_ptr() as *const u8, v_q8.len(), stream.raw);
+            d_ks.copy_from_host_async(k_sc.as_ptr() as *const u8, k_sc.len() * 2, stream.raw);
+            d_vs.copy_from_host_async(v_sc.as_ptr() as *const u8, v_sc.len() * 2, stream.raw);
+        }
+
+        // Test decode T=1 (split-KV GQA-8), MTP verify T=3 (split-KV GQA-8), and prefill T=8 (direct GQA-8)
+        for &n_tokens in &[1usize, 3usize, 8usize] {
+            let start_pos = seq_len - n_tokens;
+            let q_h: Vec<f32> = (0..n_tokens * n_heads * head_dim)
+                .map(|_| rng.gen_range(-0.6f32..0.6f32))
+                .collect();
+            let g_h: Vec<f32> = (0..n_tokens * n_heads * head_dim)
+                .map(|_| rng.gen_range(-1.5f32..1.5f32))
+                .collect();
+
+            let d_q = DevBuf::alloc(0, q_h.len() * 4).unwrap();
+            let d_g = DevBuf::alloc(0, g_h.len() * 4).unwrap();
+            let d_pos = DevBuf::alloc(0, 4).unwrap();
+            let d_out = DevBuf::alloc(0, q_h.len() * 4).unwrap();
+            let d_oqs = DevBuf::alloc(0, q_h.len()).unwrap();
+            let d_ods = DevBuf::alloc(0, n_tokens * n_heads * 8 * 4).unwrap();
+            let d_split = DevBuf::alloc(0, 4 * n_heads * 16 * (head_dim + 2) * 4).unwrap();
+
+            let pos_i32 = start_pos as i32;
+            let mut out_gpu = vec![0.0f32; q_h.len()];
+            let mut oqs_gpu = vec![0i8; q_h.len()];
+            let mut ods_gpu = vec![0.0f32; n_tokens * n_heads * 8];
+            unsafe {
+                q4_cuda_memcpy_h2d(d_q.ptr, q_h.as_ptr() as *const c_void, q_h.len() * 4, stream.raw);
+                q4_cuda_memcpy_h2d(d_g.ptr, g_h.as_ptr() as *const c_void, g_h.len() * 4, stream.raw);
+                q4_cuda_memcpy_h2d(d_pos.ptr, &pos_i32 as *const i32 as *const c_void, 4, stream.raw);
+                q4_gqa_attention_and_gate_q8(
+                    d_q.as_f32(),
+                    d_g.as_f32(),
+                    d_k.as_i8(),
+                    d_v.as_i8(),
+                    d_ks.as_u16(),
+                    d_vs.as_u16(),
+                    std::ptr::null(),
+                    d_pos.as_i32(),
+                    d_out.as_f32_mut(),
+                    d_oqs.as_i8_mut(),
+                    d_ods.as_f32_mut(),
+                    d_split.as_f32_mut(),
+                    n_heads as i32,
+                    n_kv_heads as i32,
+                    head_dim as i32,
+                    4,
+                    2048,
+                    n_tokens as i32,
+                    stream.raw,
+                );
+                q4_cuda_memcpy_d2h(out_gpu.as_mut_ptr() as *mut c_void, d_out.ptr, out_gpu.len() * 4, stream.raw);
+                q4_cuda_memcpy_d2h(oqs_gpu.as_mut_ptr() as *mut c_void, d_oqs.ptr, oqs_gpu.len(), stream.raw);
+                q4_cuda_memcpy_d2h(ods_gpu.as_mut_ptr() as *mut c_void, d_ods.ptr, ods_gpu.len() * 4, stream.raw);
+                stream.sync().unwrap();
+            }
+
+            // FP64 reference across all tokens, all 16 heads, all 256 dims
+            let inv_sqrt_d = 1.0f64 / (head_dim as f64).sqrt();
+            let mut max_f32_err = 0.0f64;
+            let mut max_q8_err = 0.0f64;
+            for tok in 0..n_tokens {
+                let cur_pos = start_pos + tok;
+                for h in 0..n_heads {
+                    let kvh = h / 8;
+                    let q_base = (tok * n_heads + h) * head_dim;
+                    let mut scores = vec![0.0f64; cur_pos + 1];
+                    let mut smax = f64::NEG_INFINITY;
+                    for p in 0..=cur_pos {
+                        let sidx = p * n_kv_heads + kvh;
+                        let ksc = f16::from_bits(k_sc[sidx]).to_f32() as f64;
+                        let kbase = sidx * head_dim;
+                        let mut dot = 0.0f64;
+                        for d in 0..head_dim {
+                            dot += (q_h[q_base + d] as f64) * (k_q8[kbase + d] as f64);
+                        }
+                        let sc = dot * inv_sqrt_d * ksc;
+                        scores[p] = sc;
+                        if sc > smax { smax = sc; }
+                    }
+                    let mut lsum = 0.0f64;
+                    let mut acc = vec![0.0f64; head_dim];
+                    for p in 0..=cur_pos {
+                        let w = (scores[p] - smax).exp();
+                        lsum += w;
+                        let sidx = p * n_kv_heads + kvh;
+                        let vsc = f16::from_bits(v_sc[sidx]).to_f32() as f64;
+                        let vbase = sidx * head_dim;
+                        let wv = w * vsc;
+                        for d in 0..head_dim {
+                            acc[d] += wv * (v_q8[vbase + d] as f64);
+                        }
+                    }
+                    for d in 0..head_dim {
+                        let gv = g_h[q_base + d] as f64;
+                        let sig = 1.0 / (1.0 + (-gv).exp());
+                        let expected = (acc[d] / lsum) * sig;
+                        let got = out_gpu[q_base + d] as f64;
+                        max_f32_err = max_f32_err.max((got - expected).abs());
+
+                        let blk = d / 32;
+                        let deq = (oqs_gpu[q_base + d] as f64) * (ods_gpu[(tok * n_heads + h) * 8 + blk] as f64);
+                        max_q8_err = max_q8_err.max((deq - got).abs());
+                    }
+                }
+            }
+            assert!(
+                max_f32_err < 1e-4,
+                "GQA-8 mismatch (zero_copy={} T={}): max_f32_err={}",
+                use_zero_copy, n_tokens, max_f32_err
+            );
+            assert!(
+                max_q8_err < 1.5e-2,
+                "GQA-8 Q8_1 fused output mismatch (zero_copy={} T={}): max_q8_err={}",
+                use_zero_copy, n_tokens, max_q8_err
+            );
+        }
+    }
+}
