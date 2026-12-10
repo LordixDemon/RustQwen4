@@ -247,6 +247,7 @@ pub fn run_synth_bench(num_gpus: usize, mode: SynthMode, use_graph: bool, gpu_ex
                 layers,
                 hc_head,
                 output_shard,
+                mtp_output_shard: None,
                 vocab_offset,
                 vocab_local,
                 mtp: None,

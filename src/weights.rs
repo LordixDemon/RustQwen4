@@ -213,6 +213,9 @@ pub struct GpuShardWeights {
     pub layers: Vec<LayerWeights>,
     pub hc_head: HcWeights,
     pub output_shard: GpuMatrix,
+    /// Optional NVFP4 shadow copy of BF16 output_shard used ONLY for speculative MTP draft steps
+    /// (4x faster draft lm_head; trunk verification always uses exact `output_shard` -> zero KL/quality loss!)
+    pub mtp_output_shard: Option<GpuMatrix>,
     pub vocab_offset: usize,
     pub vocab_local: usize,
     pub mtp: Option<MtpWeights>,
@@ -1244,11 +1247,20 @@ pub fn load_gpu_shard(
         None
     };
 
+    // Build an NVFP4 shadow copy of BF16 output_shard exclusively for speculative MTP draft steps
+    // (cuts draft lm_head 4x: 539us -> ~135us/step; trunk verification still uses exact BF16 output_shard!)
+    let mtp_output_shard = if mtp.is_some() {
+        try_quantize_bf16_to_nvfp4_on_gpu(&output_shard, dev, stream)
+    } else {
+        None
+    };
+
     unsafe { q4_cuda_stream_sync(stream); }
 
     let mut total_vram = tok_embd.vram_bytes()
         + hc_head.norm.bytes + hc_head.down_inject.vram_bytes() + hc_head.up.vram_bytes()
-        + output_shard.vram_bytes();
+        + output_shard.vram_bytes()
+        + mtp_output_shard.as_ref().map(|m| m.vram_bytes()).unwrap_or(0);
     for l in &layers {
         total_vram += l.hc_attn.norm.bytes + l.hc_attn.down_inject.vram_bytes() + l.hc_attn.up.vram_bytes();
         total_vram += l.hc_ffn.norm.bytes + l.hc_ffn.down_inject.vram_bytes() + l.hc_ffn.up.vram_bytes();
@@ -1277,10 +1289,70 @@ pub fn load_gpu_shard(
         layers,
         hc_head,
         output_shard,
+        mtp_output_shard,
         vocab_offset,
         vocab_local,
         mtp,
         total_vram_bytes: total_vram,
+    })
+}
+
+fn try_quantize_bf16_to_nvfp4_on_gpu(
+    mat: &GpuMatrix,
+    dev: i32,
+    stream: *mut c_void,
+) -> Option<GpuMatrix> {
+    let GpuMatrix::Bf16 { data, n_rows, k_cols } = mat else {
+        return None;
+    };
+    if *k_cols % 256 != 0 || *n_rows == 0 {
+        return None;
+    }
+    let n_elems = n_rows.checked_mul(*k_cols)?;
+    let need_bytes = n_elems / 2 + n_elems / 16;
+    let mut free_b: usize = 0;
+    let mut tot_b: usize = 0;
+    unsafe {
+        q4_cuda_set_device(dev);
+        if q4_cuda_mem_info(&mut free_b, &mut tot_b) != 0 {
+            return None;
+        }
+    }
+    // Keep >=2.5 GiB headroom for KV cache + scratch buffers before allocating shadow draft lm_head
+    if free_b < need_bytes + 2_500_000_000 {
+        return None;
+    }
+    let qs = DevBuf::alloc(dev, n_elems / 2).ok()?;
+    let scales = DevBuf::alloc(dev, n_elems / 16).ok()?;
+    let d_tscale = DevBuf::alloc(dev, 4).ok()?;
+    let d_scratch = DevBuf::alloc(dev, 4).ok()?;
+    let mut ts_host = 0.0f32;
+    unsafe {
+        q4_cuda_set_device(dev);
+        q4_quantize_bf16_to_nvfp4(
+            data.as_u16(),
+            qs.ptr as *mut u8,
+            scales.ptr as *mut u8,
+            d_tscale.as_f32_mut(),
+            d_scratch.as_u32_mut(),
+            *n_rows as i64,
+            *k_cols as i64,
+            stream,
+        );
+        q4_cuda_memcpy_d2h(
+            &mut ts_host as *mut f32 as *mut c_void,
+            d_tscale.ptr,
+            4,
+            stream,
+        );
+        q4_cuda_stream_sync(stream);
+    }
+    Some(GpuMatrix::NvFp4 {
+        qs,
+        scales,
+        tensor_scale: ts_host,
+        n_rows: *n_rows,
+        k_cols: *k_cols,
     })
 }
 

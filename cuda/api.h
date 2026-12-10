@@ -648,6 +648,37 @@ void q4_p2p_allreduce_hc_combine_f32(
     int n_tokens,
     void* stream);
 
+// Fused BAR1 P2P AllReduce + HC Combine + Grouped RMSNorm (+ optional Q8_1) for T<=4
+void q4_p2p_allreduce_hc_combine_rms_norm(
+    float* local_buf,
+    float* res_hc,
+    const float* inject,
+    const float* gamma,
+    float* xn,
+    int8_t* xn_qs,
+    float* xn_ds,
+    uint32_t* local_flag,
+    uint32_t* peer_flag,
+    uint32_t* seq_counter,
+    int n_embd,
+    int hc,
+    int n_tokens,
+    float eps,
+    void* stream);
+
+// 2-GPU BAR1 P2P global argmax exchange + MTP chain step advance (zero host sync!)
+void q4_p2p_argmax_advance(
+    const float* local_val,
+    const int32_t* local_idx,
+    int32_t* draft_out,
+    int32_t* tok_ids_dev,
+    int32_t* mtp_pos_dev,
+    uint32_t* local_flag,
+    uint32_t* peer_flag,
+    uint32_t* seq_counter,
+    int step_idx,
+    void* stream);
+
 // ---- Native sm_89 NVFP4 (FP4 E2M1 + per-16 FP8 E4M3 scale + per-tensor FP32 scale) ----
 void q4_quantize_bf16_to_nvfp4(
     const uint16_t* src_bf16,

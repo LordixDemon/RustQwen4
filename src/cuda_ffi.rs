@@ -626,6 +626,35 @@ unsafe extern "C" {
         n_tokens: i32,
         stream: *mut c_void,
     );
+    pub fn q4_p2p_allreduce_hc_combine_rms_norm(
+        local_buf: *mut f32,
+        res_hc: *mut f32,
+        inject: *const f32,
+        gamma: *const f32,
+        xn: *mut f32,
+        xn_qs: *mut i8,
+        xn_ds: *mut f32,
+        local_flag: *mut u32,
+        peer_flag: *mut u32,
+        seq_counter: *mut u32,
+        n_embd: i32,
+        hc: i32,
+        n_tokens: i32,
+        eps: f32,
+        stream: *mut c_void,
+    );
+    pub fn q4_p2p_argmax_advance(
+        local_val: *const f32,
+        local_idx: *const i32,
+        draft_out: *mut i32,
+        tok_ids_dev: *mut i32,
+        mtp_pos_dev: *mut i32,
+        local_flag: *mut u32,
+        peer_flag: *mut u32,
+        seq_counter: *mut u32,
+        step_idx: i32,
+        stream: *mut c_void,
+    );
     pub fn q4_quantize_bf16_to_nvfp4(
         src_bf16: *const u16,
         dst_qs: *mut u8,

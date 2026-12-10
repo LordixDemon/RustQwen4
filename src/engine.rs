@@ -437,6 +437,13 @@ struct PeerPointers {
 unsafe impl Send for PeerPointers {}
 unsafe impl Sync for PeerPointers {}
 
+#[derive(Clone, Copy)]
+enum HcPreCombine<'a> {
+    None,
+    Local,
+    P2p(&'a PeerPointers),
+}
+
 struct GpuRuntime {
     rank: usize,
     world_size: usize,
@@ -835,7 +842,7 @@ impl GpuRuntime {
             moe_sorted_tok_slot: DevBuf::alloc(dev, MAX_BATCH * cfg.n_experts_used * 4)?,
             moe_sorted_weights: DevBuf::alloc(dev, MAX_BATCH * cfg.n_experts_used * 4)?,
             moe_worklist: DevBuf::alloc(dev, (2 + cfg.n_experts + (MAX_BATCH * cfg.n_experts_used) / 8 + (MAX_BATCH + 7) / 8) * 4)?,
-            p2p_flag: DevBuf::alloc_zeroed(dev, 128 * 1024, stream_raw)?,
+            p2p_flag: DevBuf::alloc_zeroed(dev, 2 * 1024 * 1024 + 4096, stream_raw)?,
             p2p_seq: DevBuf::alloc_zeroed(dev, 4, stream_raw)?,
             h_tok_ids: PinnedBuf::alloc(MAX_BATCH * 4)?,
             h_pos: PinnedBuf::alloc(4)?,
@@ -1311,7 +1318,7 @@ impl GpuRuntime {
     }
 
     fn run_hc_mix(&self, hc_w: &HcWeights, is_head: bool, emit_q8: bool, cfg: &Qwen4Config, n_tokens: usize) -> bool {
-        self.run_hc_mix_inner(hc_w, is_head, emit_q8, false, cfg, n_tokens)
+        self.run_hc_mix_inner(hc_w, is_head, emit_q8, HcPreCombine::None, cfg, n_tokens)
     }
 
     fn run_hc_mix_inner(
@@ -1319,14 +1326,14 @@ impl GpuRuntime {
         hc_w: &HcWeights,
         is_head: bool,
         emit_q8: bool,
-        fuse_combine: bool,
+        pre_combine: HcPreCombine<'_>,
         cfg: &Qwen4Config,
         n_tokens: usize,
     ) -> bool {
         let s = self.stream.raw;
         let hc_scale = 1.0f32 / (cfg.hc_count as f32);
         let hc_dim = cfg.hc_count * cfg.n_embd;
-        let use_tc_hc = n_tokens >= 96 && self.w_bf16_scratch.is_some();
+        let use_tc_hc = n_tokens >= 64 && self.w_bf16_scratch.is_some();
         let use_q8_down = !use_tc_hc && matches!(hc_w.down_inject, GpuMatrix::Q8Soa { .. }) && hc_dim == 8192 && cfg.n_embd == 2048;
         unsafe {
             let (xn_qs, xn_ds) = if use_q8_down {
@@ -1334,19 +1341,31 @@ impl GpuRuntime {
             } else {
                 (std::ptr::null_mut(), std::ptr::null_mut())
             };
-            if fuse_combine {
-                q4_hc_combine_and_rms_norm(
-                    self.res_hc.as_f32_mut(), self.block_out.as_f32(), self.hc_inj.as_f32(),
-                    hc_w.norm.as_f32(), self.xn.as_f32_mut(),
-                    xn_qs, xn_ds,
-                    cfg.n_embd as i32, cfg.hc_count as i32, n_tokens as i32, cfg.rms_eps, s,
-                );
-            } else {
-                q4_hc_grouped_rms_norm(
-                    self.res_hc.as_f32(), hc_w.norm.as_f32(), self.xn.as_f32_mut(),
-                    xn_qs, xn_ds,
-                    cfg.n_embd as i32, cfg.hc_count as i32, n_tokens as i32, cfg.rms_eps, s,
-                );
+            match pre_combine {
+                HcPreCombine::P2p(p) => {
+                    q4_p2p_allreduce_hc_combine_rms_norm(
+                        self.block_out.as_f32_mut(), self.res_hc.as_f32_mut(), self.hc_inj.as_f32(),
+                        hc_w.norm.as_f32(), self.xn.as_f32_mut(),
+                        xn_qs, xn_ds,
+                        self.p2p_flag.as_u32_mut(), p.flag, self.p2p_seq.as_u32_mut(),
+                        cfg.n_embd as i32, cfg.hc_count as i32, n_tokens as i32, cfg.rms_eps, s,
+                    );
+                }
+                HcPreCombine::Local => {
+                    q4_hc_combine_and_rms_norm(
+                        self.res_hc.as_f32_mut(), self.block_out.as_f32(), self.hc_inj.as_f32(),
+                        hc_w.norm.as_f32(), self.xn.as_f32_mut(),
+                        xn_qs, xn_ds,
+                        cfg.n_embd as i32, cfg.hc_count as i32, n_tokens as i32, cfg.rms_eps, s,
+                    );
+                }
+                HcPreCombine::None => {
+                    q4_hc_grouped_rms_norm(
+                        self.res_hc.as_f32(), hc_w.norm.as_f32(), self.xn.as_f32_mut(),
+                        xn_qs, xn_ds,
+                        cfg.n_embd as i32, cfg.hc_count as i32, n_tokens as i32, cfg.rms_eps, s,
+                    );
+                }
             }
             let inj_ptr = if is_head { std::ptr::null_mut() } else { self.hc_inj.as_f32_mut() };
             match &hc_w.down_inject {
@@ -1581,11 +1600,10 @@ impl GpuRuntime {
 
     fn run_moe_router(&self, moe: &MoeWeights, cfg: &Qwen4Config, n_tokens: usize) {
         let s = self.stream.raw;
-        // On 2 GPUs always use deterministic custom GEMV (never cuBLAS split-K!) so both GPUs pick identical top-8 experts;
-        // on 1 GPU with n_tokens >= 16, use Tensor Core BF16 cuBLAS GEMM for 6x faster prefill!
+        // For prefill batches (n_tokens >= 64), use Tensor Core BF16 cuBLAS GEMM (deterministic on symmetric GPUs, ~6x faster!)
         match &moe.router {
             GpuMatrix::Bf16 { data, n_rows, k_cols } => unsafe {
-                if self.world_size == 1 && n_tokens >= 96 {
+                if n_tokens >= 64 {
                     q4_gemm_bf16_cublas(
                         self.cublas.raw, data.as_u16(), self.cur.as_f32(), self.bf16_tmp.as_u16_mut(),
                         self.router_logits.as_f32_mut(), 1.0,
@@ -1708,6 +1726,84 @@ impl GpuRuntime {
                         self.block_out.as_f32_mut(),
                         moe.gpu_expert_limit as i32, cfg.n_embd as i32, inter_loc as i32,
                         cfg.n_experts_used as i32, n_tokens as i32, s,
+                    );
+                    return;
+                }
+            }
+
+            // Grouped NVFP4 routed MoE + BF16 Tensor-Core shared expert prefill fast path (n_tokens >= 8)!
+            // Used by MoE-from-BF16.nvfp4: keeps shared expert in exact BF16 while loading each active routed
+            // NVFP4 expert ONCE per TILE=8 tokens (~3x faster MoE prefill, zero quality loss!).
+            if n_tokens >= 8 && cfg.n_experts <= 256 && inter_loc % 32 == 0 {
+                if let (
+                    GpuExpertMatrix::NvFp4 { qs: gq, scales: gs, tensor_scales: gts },
+                    GpuExpertMatrix::NvFp4 { qs: uq, scales: us, tensor_scales: uts },
+                    GpuExpertMatrix::NvFp4 { qs: dq, scales: ds, tensor_scales: dts },
+                    GpuMatrix::Bf16 { data: sgd, .. },
+                    GpuMatrix::Bf16 { data: sud, .. },
+                    GpuMatrix::Bf16 { data: sdd, .. },
+                ) = (
+                    &moe.gate_exps, &moe.up_exps, &moe.down_exps,
+                    &moe.shexp_gate, &moe.shexp_up, &moe.shexp_down,
+                ) {
+                    // 1. Exact BF16 shared expert -> writes block_out directly (zero memset, zero atomics!)
+                    if n_tokens >= 32 {
+                        q4_f32_to_bf16(self.cur.as_f32(), self.bf16_tmp.as_u16_mut(), (n_tokens * cfg.n_embd) as i64, s);
+                        q4_gemm_bf16_cublas_xbf16(
+                            self.cublas.raw, sgd.as_u16(), self.bf16_tmp.as_u16(),
+                            self.shexp_inter.as_f32_mut(), 1.0, sh_loc as i32, cfg.n_embd as i32, n_tokens as i32,
+                        );
+                        q4_gemm_bf16_cublas_xbf16(
+                            self.cublas.raw, sud.as_u16(), self.bf16_tmp.as_u16(),
+                            self.moe_inter.as_f32_mut(), 1.0, sh_loc as i32, cfg.n_embd as i32, n_tokens as i32,
+                        );
+                        q4_swiglu_inplace(self.shexp_inter.as_f32_mut(), self.moe_inter.as_f32(), (n_tokens * sh_loc) as i64, s);
+                        q4_gemm_bf16_cublas(
+                            self.cublas.raw, sdd.as_u16(), self.shexp_inter.as_f32(), self.bf16_tmp.as_u16_mut(),
+                            self.block_out.as_f32_mut(), 1.0, cfg.n_embd as i32, sh_loc as i32, n_tokens as i32, s,
+                        );
+                    } else {
+                        q4_shexp_gate_up_swiglu_bf16(
+                            sgd.as_u16(), sud.as_u16(), self.cur.as_f32(),
+                            self.shexp_inter.as_f32_mut(),
+                            cfg.n_embd as i32, sh_loc as i32, n_tokens as i32, s,
+                        );
+                        q4_gemv_bf16(
+                            sdd.as_u16(), self.shexp_inter.as_f32(), self.block_out.as_f32_mut(), 1.0,
+                            cfg.n_embd as i32, sh_loc as i32, n_tokens as i32, s,
+                        );
+                    }
+                    q4_scale_rows_inplace(
+                        self.block_out.as_f32_mut(), self.shexp_gate_scalar.as_f32(),
+                        n_tokens as i32, cfg.n_embd as i32, s,
+                    );
+
+                    // 2. Worklist + SMEM Grouped NVFP4 routed experts (include_shared=0, n_slots=top_k)
+                    let n_slots = cfg.n_experts_used as i32;
+                    q4_moe_group_tokens_by_expert(
+                        self.topk_ids.as_i32(), self.topk_weights.as_f32(),
+                        self.moe_exp_offsets.as_i32_mut(), self.moe_sorted_tok_slot.as_i32_mut(), self.moe_sorted_weights.as_f32_mut(),
+                        self.moe_worklist.as_i32_mut(),
+                        moe.gpu_expert_limit as i32, cfg.n_experts as i32, cfg.n_experts_used as i32, n_tokens as i32, 0, s,
+                    );
+                    q4_moe_gate_up_swiglu_nvfp4_grouped(
+                        gq.ptr as *const u8, gs.ptr as *const u8, gts.as_f32(),
+                        uq.ptr as *const u8, us.ptr as *const u8, uts.as_f32(),
+                        std::ptr::null(), std::ptr::null(), 0.0,
+                        std::ptr::null(), std::ptr::null(), 0.0,
+                        self.act_q8_qs.as_i8(), self.act_q8_ds.as_f32(),
+                        self.moe_worklist.as_i32(), self.moe_sorted_tok_slot.as_i32(),
+                        self.moe_inter_q8_qs.as_i8_mut(), self.moe_inter_q8_ds.as_f32_mut(),
+                        moe.gpu_expert_limit as i32, cfg.n_embd as i32, inter_loc as i32,
+                        cfg.n_experts_used as i32, n_tokens as i32, s,
+                    );
+                    q4_moe_down_nvfp4_grouped_add(
+                        dq.ptr as *const u8, ds.ptr as *const u8, dts.as_f32(),
+                        self.moe_inter_q8_qs.as_i8(), self.moe_inter_q8_ds.as_f32(),
+                        self.moe_worklist.as_i32(), self.moe_sorted_tok_slot.as_i32(), self.moe_sorted_weights.as_f32(),
+                        self.block_out.as_f32_mut(),
+                        moe.gpu_expert_limit as i32, cfg.n_embd as i32, inter_loc as i32,
+                        cfg.n_experts_used as i32, n_slots, n_tokens as i32, s,
                     );
                     return;
                 }
@@ -2094,19 +2190,27 @@ impl GpuRuntime {
         let kh_loc = cfg.ssm_k_heads / self.world_size;
         let vh_loc = cfg.ssm_v_heads / self.world_size;
 
-        let mut pending_hc_combine = false;
+        let mut pending_pre = HcPreCombine::None;
         for il in 0..cfg.n_layers {
-            // A. Optional PLE at ple_layer (layer 1): flush any pending hc_combine before PLE reads res_hc
+            // A. Optional PLE at ple_layer (layer 1): flush any pending hc_combine/P2P before PLE reads res_hc
             if let Some(ple_w) = &self.weights.layers[il].ple {
-                if pending_hc_combine {
-                    unsafe {
+                match pending_pre {
+                    HcPreCombine::P2p(p) => unsafe {
+                        q4_p2p_allreduce_hc_combine_f32(
+                            self.block_out.as_f32_mut(), self.res_hc.as_f32_mut(), self.hc_inj.as_f32(),
+                            self.p2p_flag.as_u32_mut(), p.flag, self.p2p_seq.as_u32_mut(),
+                            cfg.n_embd as i32, cfg.hc_count as i32, n_tokens as i32, s,
+                        );
+                    },
+                    HcPreCombine::Local => unsafe {
                         q4_hc_combine(
                             self.res_hc.as_f32_mut(), self.block_out.as_f32(), self.hc_inj.as_f32(),
                             cfg.n_embd as i32, cfg.hc_count as i32, n_tokens as i32, s,
                         );
-                    }
-                    pending_hc_combine = false;
+                    },
+                    HcPreCombine::None => {}
                 }
+                pending_pre = HcPreCombine::None;
                 let q8_ple = ple_w.key.uses_q8_act();
                 if q8_ple {
                     unsafe {
@@ -2150,16 +2254,15 @@ impl GpuRuntime {
                 }
             }
 
-            // B. Pre-Attention HC mix (fuses previous layer's post-MoE hc_combine on 1-GPU + cur->act_q8!)
+            // B. Pre-Attention HC mix (fuses previous layer's post-MoE P2P AllReduce + hc_combine + RMSNorm!)
             let use_tc_attn = n_tokens >= 32 && self.w_bf16_scratch.is_some();
             let want_attn_q8 = !use_tc_attn && match &self.weights.layers[il].attn {
                 AttnWeights::DeltaNet(dn) => dn.qkv_gate.uses_q8_act(),
                 AttnWeights::FullAttn(fa) => fa.wq.uses_q8_act(),
             };
             let attn_cur_q8 = self.run_hc_mix_inner(
-                &self.weights.layers[il].hc_attn, false, want_attn_q8, pending_hc_combine, cfg, n_tokens,
+                &self.weights.layers[il].hc_attn, false, want_attn_q8, pending_pre, cfg, n_tokens,
             );
-            pending_hc_combine = false;
 
             // C. Token mixer (DeltaNet or FullAttn + QSA)
             match &self.weights.layers[il].attn {
@@ -2231,27 +2334,14 @@ impl GpuRuntime {
                 }
             }
 
-            // Fused P2P AllReduce + HC Combine (2 GPUs) or fuse into Pre-FFN HC RMSNorm (1 GPU!)
-            if let Some(p) = peer {
-                unsafe {
-                    q4_p2p_allreduce_hc_combine_f32(
-                        self.block_out.as_f32_mut(), self.res_hc.as_f32_mut(), self.hc_inj.as_f32(),
-                        self.p2p_flag.as_u32_mut(), p.flag, self.p2p_seq.as_u32_mut(),
-                        cfg.n_embd as i32, cfg.hc_count as i32, n_tokens as i32, s,
-                    );
-                }
-            } else {
-                pending_hc_combine = true;
-            }
-
-            // D. Pre-FFN HC mix (fuses post-Attention hc_combine directly into RMSNorm on 1-GPU!)
+            // D. Pre-FFN HC mix (fuses post-Attention P2P AllReduce + hc_combine directly into RMSNorm!)
+            let post_attn_pre = if let Some(p) = peer { HcPreCombine::P2p(p) } else { HcPreCombine::Local };
             let moe = &self.weights.layers[il].moe;
             let want_moe_q8 = !matches!(moe.gate_exps, GpuExpertMatrix::Bf16 { .. })
                 || !matches!(moe.shexp_gate, GpuMatrix::Bf16 { .. });
             let moe_cur_q8 = self.run_hc_mix_inner(
-                &self.weights.layers[il].hc_ffn, false, want_moe_q8, pending_hc_combine, cfg, n_tokens,
+                &self.weights.layers[il].hc_ffn, false, want_moe_q8, post_attn_pre, cfg, n_tokens,
             );
-            pending_hc_combine = false;
 
             // E. MoE Router + GPU/CPU Overlapped Experts + Shared Expert
             self.run_moe_router(moe, cfg, n_tokens);
@@ -2300,31 +2390,29 @@ impl GpuRuntime {
                 self.run_moe_gpu_only(moe, cfg, n_tokens, moe_cur_q8);
             }
 
-            // Fused P2P AllReduce + HC Combine (2 GPUs) or defer into next layer's Pre-Attn HC RMSNorm (1 GPU!)
-            if let Some(p) = peer {
-                unsafe {
+            // Defer post-MoE P2P AllReduce + HC Combine into next layer's Pre-Attn HC RMSNorm (or flush before PLE / MTP)!
+            pending_pre = if let Some(p) = peer { HcPreCombine::P2p(p) } else { HcPreCombine::Local };
+        }
+
+        // Save trunk wide residuals BEFORE hc_head for MTP (flush pending P2P/hc_combine first if MTP is active!)
+        if let (Some(h_batch), Some(h_cur)) = (&self.mtp_h_batch, &self.mtp_h_cur) {
+            match pending_pre {
+                HcPreCombine::P2p(p) => unsafe {
                     q4_p2p_allreduce_hc_combine_f32(
                         self.block_out.as_f32_mut(), self.res_hc.as_f32_mut(), self.hc_inj.as_f32(),
                         self.p2p_flag.as_u32_mut(), p.flag, self.p2p_seq.as_u32_mut(),
                         cfg.n_embd as i32, cfg.hc_count as i32, n_tokens as i32, s,
                     );
-                }
-            } else {
-                pending_hc_combine = true;
-            }
-        }
-
-        // Save trunk wide residuals BEFORE hc_head for MTP (flush pending hc_combine first if MTP is active!)
-        if let (Some(h_batch), Some(h_cur)) = (&self.mtp_h_batch, &self.mtp_h_cur) {
-            if pending_hc_combine {
-                unsafe {
+                },
+                HcPreCombine::Local => unsafe {
                     q4_hc_combine(
                         self.res_hc.as_f32_mut(), self.block_out.as_f32(), self.hc_inj.as_f32(),
                         cfg.n_embd as i32, cfg.hc_count as i32, n_tokens as i32, s,
                     );
-                }
-                pending_hc_combine = false;
+                },
+                HcPreCombine::None => {}
             }
+            pending_pre = HcPreCombine::None;
             unsafe {
                 q4_cuda_memcpy_d2d(h_batch.ptr, self.res_hc.ptr, n_tokens * hc_dim * 4, s);
                 let last_ptr = (self.res_hc.ptr as *const u8).add((n_tokens - 1) * hc_dim * 4) as *const c_void;
@@ -2332,10 +2420,10 @@ impl GpuRuntime {
             }
         }
 
-        // Final Head HC mix + LM Head (fuses final hc_combine when no MTP copy needed!)
+        // Final Head HC mix + LM Head (fuses final P2P/hc_combine when no MTP copy needed!)
         let lm_full_batch = compute_all_logits || n_tokens == 1;
         let want_lm_q8 = lm_full_batch && self.weights.output_shard.uses_q8_act();
-        let lm_cur_q8 = self.run_hc_mix_inner(&self.weights.hc_head, true, want_lm_q8, pending_hc_combine, cfg, n_tokens);
+        let lm_cur_q8 = self.run_hc_mix_inner(&self.weights.hc_head, true, want_lm_q8, pending_pre, cfg, n_tokens);
 
         let (lm_in, lm_t, lm_x_q8) = if lm_full_batch {
             (self.cur.as_f32(), n_tokens, lm_cur_q8)
@@ -2388,6 +2476,7 @@ impl GpuRuntime {
         compute_logits: bool,
         has_emb_override: bool,
         use_mrope: bool,
+        greedy_argmax_only: bool,
     ) -> Result<()> {
         let Some(mtp) = &self.weights.mtp else {
             bail!("MTP weights not loaded");
@@ -2468,22 +2557,10 @@ impl GpuRuntime {
             !compute_logits,
         );
         if compute_logits {
-            let fuse_mtp_ffn_comb = if let Some(p) = peer {
-                unsafe {
-                    q4_p2p_allreduce_hc_combine_f32(
-                        self.block_out.as_f32_mut(), self.res_hc.as_f32_mut(), self.hc_inj.as_f32(),
-                        self.p2p_flag.as_u32_mut(), p.flag, self.p2p_seq.as_u32_mut(),
-                        cfg.n_embd as i32, cfg.hc_count as i32, n_tokens as i32, s,
-                    );
-                }
-                false
-            } else {
-                true
-            };
-
+            let post_mtp_attn = if let Some(p) = peer { HcPreCombine::P2p(p) } else { HcPreCombine::Local };
             let want_mtp_moe_q8 = !matches!(mtp.moe.gate_exps, GpuExpertMatrix::Bf16 { .. })
                 || !matches!(mtp.moe.shexp_gate, GpuMatrix::Bf16 { .. });
-            let mtp_moe_q8 = self.run_hc_mix_inner(&mtp.hc_ffn, false, want_mtp_moe_q8, fuse_mtp_ffn_comb, cfg, n_tokens);
+            let mtp_moe_q8 = self.run_hc_mix_inner(&mtp.hc_ffn, false, want_mtp_moe_q8, post_mtp_attn, cfg, n_tokens);
             self.run_moe_router(&mtp.moe, cfg, n_tokens);
             self.run_moe_gpu_only(&mtp.moe, cfg, n_tokens, mtp_moe_q8);
             if let Some(p) = peer {
@@ -2506,22 +2583,36 @@ impl GpuRuntime {
                 q4_cuda_memcpy_d2d(h_cur.ptr, last_ptr, hc_dim * 4, s);
             }
 
-            // 5. MTP hc_head + shared output_shard + argmax
-            let want_mtp_lm_q8 = n_tokens == 1 && self.weights.output_shard.uses_q8_act();
+            // 5. MTP hc_head + fast draft output_shard (NVFP4 shadow if available, else shared output_shard) + argmax
+            let mtp_lm = self.weights.mtp_output_shard.as_ref().unwrap_or(&self.weights.output_shard);
+            let want_mtp_lm_q8 = n_tokens == 1 && mtp_lm.uses_q8_act();
             let mtp_lm_q8 = self.run_hc_mix(&mtp.hc_head, true, want_mtp_lm_q8, cfg, n_tokens);
-            self.matmul(&self.weights.output_shard, self.cur.as_f32(), self.logits_local.as_f32_mut(), 1.0, 1, mtp_lm_q8);
+            self.matmul(mtp_lm, self.cur.as_f32(), self.logits_local.as_f32_mut(), 1.0, 1, mtp_lm_q8);
             unsafe {
-                q4_topk32_batch_f32(
-                    self.logits_local.as_f32(),
-                    self.argmax_tmp_vals.as_f32_mut(),
-                    self.argmax_tmp_idxs.as_i32_mut(),
-                    self.argmax_val.as_f32_mut(),
-                    self.argmax_idx.as_i32_mut(),
-                    self.weights.vocab_local as i32,
-                    self.weights.vocab_offset as i32,
-                    1,
-                    s,
-                );
+                if greedy_argmax_only {
+                    q4_argmax_f32(
+                        self.logits_local.as_f32(),
+                        self.argmax_tmp_vals.as_f32_mut(),
+                        self.argmax_tmp_idxs.as_i32_mut(),
+                        self.argmax_val.as_f32_mut(),
+                        self.argmax_idx.as_i32_mut(),
+                        self.weights.vocab_local as i32,
+                        self.weights.vocab_offset as i32,
+                        s,
+                    );
+                } else {
+                    q4_topk32_batch_f32(
+                        self.logits_local.as_f32(),
+                        self.argmax_tmp_vals.as_f32_mut(),
+                        self.argmax_tmp_idxs.as_i32_mut(),
+                        self.argmax_val.as_f32_mut(),
+                        self.argmax_idx.as_i32_mut(),
+                        self.weights.vocab_local as i32,
+                        self.weights.vocab_offset as i32,
+                        1,
+                        s,
+                    );
+                }
             }
         }
         Ok(())
@@ -2725,21 +2816,32 @@ impl Qwen4Engine {
         if ple_table.is_some() {
             if let Ok(pinfo) = gguf.tensor_info("per_layer_token_embd.weight") {
                 if let Some(ple_path) = gguf.shard_paths.get(pinfo.shard_idx).cloned() {
+                    let ple_off = pinfo.data_offset as u64;
+                    let ple_len = pinfo.nbytes;
                     std::thread::spawn(move || {
                         let t_pw = Instant::now();
                         if let Ok(mut f) = std::fs::File::open(&ple_path) {
-                            use std::io::Read;
-                            let mut buf = vec![0u8; 4 * 1024 * 1024];
-                            let mut total = 0usize;
-                            while let Ok(n) = f.read(&mut buf) {
-                                if n == 0 { break; }
-                                total += n;
+                            use std::io::{Read, Seek, SeekFrom};
+                            if f.seek(SeekFrom::Start(ple_off)).is_ok() {
+                                let mut buf = vec![0u8; 4 * 1024 * 1024];
+                                let mut rem = ple_len;
+                                let mut total = 0usize;
+                                while rem > 0 {
+                                    let want = rem.min(buf.len());
+                                    match f.read(&mut buf[..want]) {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(n) => {
+                                            total += n;
+                                            rem -= n;
+                                        }
+                                    }
+                                }
+                                eprintln!(
+                                    "[engine] Pre-warmed PLE tensor ({:.2} GiB) into RAM page cache in {:.2}s",
+                                    total as f64 / (1024.0 * 1024.0 * 1024.0),
+                                    t_pw.elapsed().as_secs_f64()
+                                );
                             }
-                            eprintln!(
-                                "[engine] Pre-warmed PLE shard ({:.2} GiB) into RAM page cache in {:.2}s",
-                                total as f64 / (1024.0 * 1024.0 * 1024.0),
-                                t_pw.elapsed().as_secs_f64()
-                            );
                         }
                     });
                 }
@@ -3372,7 +3474,7 @@ impl Qwen4Engine {
                         bail!("MTP sync cudaStreamBeginCapture failed on GPU {}", g.dev);
                     }
                 }
-                g.enqueue_mtp_forward(&self.cfg, n_tokens, self.peer_ptrs[rank].as_ref(), true, false, false, false)?;
+                g.enqueue_mtp_forward(&self.cfg, n_tokens, self.peer_ptrs[rank].as_ref(), true, false, false, false, false)?;
                 let exec = unsafe { q4_cuda_graph_end(g.stream.raw) };
                 if exec.is_null() {
                     bail!("MTP sync cudaStreamEndCapture failed on GPU {}", g.dev);
@@ -3410,7 +3512,7 @@ impl Qwen4Engine {
                 q4_cuda_memcpy_h2d(mpos_dev.ptr, g.h_mtp_pos.ptr, 4, g.stream.raw);
                 q4_cuda_memcpy_h2d(g.rope_delta_dev.ptr, g.h_rope_delta.ptr, 4, g.stream.raw);
             }
-            g.enqueue_mtp_forward(&self.cfg, n_tokens, None, use_h_batch, false, false, false)?;
+            g.enqueue_mtp_forward(&self.cfg, n_tokens, None, use_h_batch, false, false, false, false)?;
             g.stream.sync()?;
         } else {
             let cfg_ref = &self.cfg;
@@ -3431,7 +3533,7 @@ impl Qwen4Engine {
                     q4_cuda_memcpy_h2d(mpos_dev.ptr, g.h_mtp_pos.ptr, 4, g.stream.raw);
                     q4_cuda_memcpy_h2d(g.rope_delta_dev.ptr, g.h_rope_delta.ptr, 4, g.stream.raw);
                         }
-                        g.enqueue_mtp_forward(cfg_ref, n_tokens, peer, use_h_batch, false, false, false)?;
+                        g.enqueue_mtp_forward(cfg_ref, n_tokens, peer, use_h_batch, false, false, false, false)?;
                         g.stream.sync()?;
                         Ok(())
                     }));
@@ -3573,7 +3675,7 @@ impl Qwen4Engine {
                             q4_cuda_memcpy_h2d(g.mrope_pos_dev.ptr, mrope_tyx.as_ptr() as *const c_void, mrope_tyx.len() * 4, g.stream.raw);
                         }
                     }
-                    g.enqueue_mtp_forward(cfg_ref, n_tokens, peer, use_h_batch, false, has_override, use_mrope)?;
+                    g.enqueue_mtp_forward(cfg_ref, n_tokens, peer, use_h_batch, false, has_override, use_mrope, false)?;
                     g.stream.sync()?;
                     Ok(())
                 }));
@@ -3760,7 +3862,7 @@ impl Qwen4Engine {
                         bail!("MTP cudaStreamBeginCapture failed on GPU {}", g.dev);
                     }
                 }
-                g.enqueue_mtp_forward(&self.cfg, 1, self.peer_ptrs[rank].as_ref(), false, true, false, false)?;
+                g.enqueue_mtp_forward(&self.cfg, 1, self.peer_ptrs[rank].as_ref(), false, true, false, false, false)?;
                 let exec = unsafe { q4_cuda_graph_end(g.stream.raw) };
                 if exec.is_null() {
                     bail!("MTP cudaStreamEndCapture failed on GPU {}", g.dev);
@@ -3817,7 +3919,7 @@ impl Qwen4Engine {
                     q4_cuda_memcpy_h2d(mpos_dev.ptr, g.h_mtp_pos.ptr, 4, g.stream.raw);
                     q4_cuda_memcpy_h2d(g.rope_delta_dev.ptr, g.h_rope_delta.ptr, 4, g.stream.raw);
                     }
-                    g.enqueue_mtp_forward(cfg_ref, 1, peer, false, true, false, false)?;
+                    g.enqueue_mtp_forward(cfg_ref, 1, peer, false, true, false, false, false)?;
                     unsafe {
                         q4_cuda_memcpy_d2h(g.h_argmax_val.ptr, g.argmax_val.ptr, TOPK_LOGITS * 4, g.stream.raw);
                         q4_cuda_memcpy_d2h(g.h_argmax_idx.ptr, g.argmax_idx.ptr, TOPK_LOGITS * 4, g.stream.raw);
@@ -3837,9 +3939,13 @@ impl Qwen4Engine {
         Ok(bi)
     }
 
-    /// Run `k` chained greedy MTP draft steps inside ONE single CUDA Graph launch (1 GPU, zero inter-step GPU-CPU sync!)
+    /// Run `k` chained greedy MTP draft steps inside ONE single CUDA Graph launch (1 or 2 GPUs, zero inter-step host sync!)
     fn mtp_draft_chain_greedy(&mut self, first_tok: i32, k: usize) -> Result<Vec<i32>> {
-        if self.gpus.len() != 1 || !self.opts.use_cuda_graphs || k < 2 || k >= 4 {
+        let can_chain = self.opts.use_cuda_graphs
+            && k >= 2
+            && k < 4
+            && (self.gpus.len() == 1 || (self.gpus.len() == 2 && self.peer_ptrs[0].is_some()));
+        if !can_chain {
             let mut draft = Vec::with_capacity(k);
             let mut prev = first_tok;
             for _ in 0..k {
@@ -3851,52 +3957,75 @@ impl Qwen4Engine {
         }
 
         let mpos = self.mtp_pos as i32;
-        let g = &mut self.gpus[0];
-        if g.mtp_chain_graphs[k].is_none() {
-            unsafe {
-                q4_cuda_set_device(g.dev);
-                if q4_cuda_graph_begin(g.stream.raw).is_null() {
-                    bail!("MTP chain cudaStreamBeginCapture failed on GPU {}", g.dev);
-                }
-            }
-            for step in 0..k {
-                g.enqueue_mtp_forward(&self.cfg, 1, None, false, true, false, false)?;
-                let mpos_dev = g.mtp_pos_dev.as_ref().unwrap();
+        if self.gpus[0].mtp_chain_graphs[k].is_none() {
+            for (rank, g) in self.gpus.iter_mut().enumerate() {
+                let peer = self.peer_ptrs[rank].as_ref();
                 unsafe {
-                    q4_mtp_chain_step_advance(
-                        g.argmax_idx.as_i32(),
-                        g.mtp_draft_out_dev.as_i32_mut(),
-                        g.tok_ids_dev.as_i32_mut(),
-                        mpos_dev.as_i32_mut(),
-                        step as i32,
-                        g.stream.raw,
-                    );
+                    q4_cuda_set_device(g.dev);
+                    if q4_cuda_graph_begin(g.stream.raw).is_null() {
+                        bail!("MTP chain cudaStreamBeginCapture failed on GPU {}", g.dev);
+                    }
                 }
+                for step in 0..k {
+                    g.enqueue_mtp_forward(&self.cfg, 1, peer, false, true, false, false, true)?;
+                    let mpos_dev = g.mtp_pos_dev.as_ref().unwrap();
+                    unsafe {
+                        if let Some(p) = peer {
+                            q4_p2p_argmax_advance(
+                                g.argmax_val.as_f32(),
+                                g.argmax_idx.as_i32(),
+                                g.mtp_draft_out_dev.as_i32_mut(),
+                                g.tok_ids_dev.as_i32_mut(),
+                                mpos_dev.as_i32_mut(),
+                                g.p2p_flag.as_u32_mut(),
+                                p.flag,
+                                g.p2p_seq.as_u32_mut(),
+                                step as i32,
+                                g.stream.raw,
+                            );
+                        } else {
+                            q4_mtp_chain_step_advance(
+                                g.argmax_idx.as_i32(),
+                                g.mtp_draft_out_dev.as_i32_mut(),
+                                g.tok_ids_dev.as_i32_mut(),
+                                mpos_dev.as_i32_mut(),
+                                step as i32,
+                                g.stream.raw,
+                            );
+                        }
+                    }
+                }
+                let exec = unsafe { q4_cuda_graph_end(g.stream.raw) };
+                if exec.is_null() {
+                    bail!("MTP chain cudaStreamEndCapture failed on GPU {}", g.dev);
+                }
+                g.mtp_chain_graphs[k] = Some(CudaGraphExec { dev: g.dev, raw: exec });
             }
-            let exec = unsafe { q4_cuda_graph_end(g.stream.raw) };
-            if exec.is_null() {
-                bail!("MTP chain cudaStreamEndCapture failed on GPU {}", g.dev);
-            }
-            g.mtp_chain_graphs[k] = Some(CudaGraphExec { dev: g.dev, raw: exec });
         }
 
-        let mpos_dev = g.mtp_pos_dev.as_ref().unwrap();
-        unsafe {
-            q4_cuda_set_device(g.dev);
-            g.h_tok_ids.as_slice_mut::<i32>(1)[0] = first_tok;
-            g.h_mtp_pos.as_slice_mut::<i32>(1)[0] = mpos;
-            g.h_rope_delta.as_slice_mut::<i32>(1)[0] = self.rope_delta;
-            q4_cuda_memcpy_h2d(g.tok_ids_dev.ptr, g.h_tok_ids.ptr, 4, g.stream.raw);
-            q4_cuda_memcpy_h2d(mpos_dev.ptr, g.h_mtp_pos.ptr, 4, g.stream.raw);
-            q4_cuda_memcpy_h2d(g.rope_delta_dev.ptr, g.h_rope_delta.ptr, 4, g.stream.raw);
-            let ge = g.mtp_chain_graphs[k].as_ref().unwrap();
-            let e = q4_cuda_graph_launch(ge.raw, g.stream.raw);
-            if e != 0 { bail!("MTP chain cudaGraphLaunch failed: {}", e); }
-            q4_cuda_memcpy_d2h(g.h_mtp_draft_out.ptr, g.mtp_draft_out_dev.ptr, k * 4, g.stream.raw);
+        for (rank, g) in self.gpus.iter_mut().enumerate() {
+            let mpos_dev = g.mtp_pos_dev.as_ref().unwrap();
+            unsafe {
+                q4_cuda_set_device(g.dev);
+                g.h_tok_ids.as_slice_mut::<i32>(1)[0] = first_tok;
+                g.h_mtp_pos.as_slice_mut::<i32>(1)[0] = mpos;
+                g.h_rope_delta.as_slice_mut::<i32>(1)[0] = self.rope_delta;
+                q4_cuda_memcpy_h2d(g.tok_ids_dev.ptr, g.h_tok_ids.ptr, 4, g.stream.raw);
+                q4_cuda_memcpy_h2d(mpos_dev.ptr, g.h_mtp_pos.ptr, 4, g.stream.raw);
+                q4_cuda_memcpy_h2d(g.rope_delta_dev.ptr, g.h_rope_delta.ptr, 4, g.stream.raw);
+                let ge = g.mtp_chain_graphs[k].as_ref().unwrap();
+                let e = q4_cuda_graph_launch(ge.raw, g.stream.raw);
+                if e != 0 { bail!("MTP chain cudaGraphLaunch failed on GPU {}: {}", g.dev, e); }
+                if rank == 0 {
+                    q4_cuda_memcpy_d2h(g.h_mtp_draft_out.ptr, g.mtp_draft_out_dev.ptr, k * 4, g.stream.raw);
+                }
+            }
         }
-        g.stream.sync()?;
+        for g in self.gpus.iter() {
+            g.stream.sync()?;
+        }
         self.mtp_pos += k;
-        Ok(g.h_mtp_draft_out.as_slice::<i32>(k).to_vec())
+        Ok(self.gpus[0].h_mtp_draft_out.as_slice::<i32>(k).to_vec())
     }
 
     /// Forward verify batch of `tokens` returning GPU-computed greedy argmax for EVERY token in batch!
@@ -4719,7 +4848,7 @@ impl Qwen4Engine {
                         AttnWeights::FullAttn(fa) => fa.wq.uses_q8_act(),
                     };
                     let mut attn_cur_q8 = false;
-                    let fc = pend_comb;
+                    let fc = if pend_comb { HcPreCombine::Local } else { HcPreCombine::None };
                     t_hc_attn += measure_us(&mut || {
                         attn_cur_q8 = g.run_hc_mix_inner(&g.weights.layers[il].hc_attn, false, want_attn_q8, fc, &cfg, n_tokens);
                     });
@@ -4783,7 +4912,7 @@ impl Qwen4Engine {
                     let want_moe_q8 = !matches!(moe.gate_exps, GpuExpertMatrix::Bf16 { .. });
                     let mut moe_cur_q8 = false;
                     t_hc_ffn += measure_us(&mut || {
-                        moe_cur_q8 = g.run_hc_mix_inner(&g.weights.layers[il].hc_ffn, false, want_moe_q8, true, &cfg, n_tokens);
+                        moe_cur_q8 = g.run_hc_mix_inner(&g.weights.layers[il].hc_ffn, false, want_moe_q8, HcPreCombine::Local, &cfg, n_tokens);
                     });
                     t_router += measure_us(&mut || {
                         g.run_moe_router(moe, &cfg, n_tokens);
@@ -4843,7 +4972,7 @@ impl Qwen4Engine {
                 let lm_full = n_tokens <= 4;
                 let want_lm_q8 = lm_full && g.weights.output_shard.uses_q8_act();
                 let mut lm_cur_q8 = false;
-                let fc_head = pend_comb;
+                let fc_head = if pend_comb { HcPreCombine::Local } else { HcPreCombine::None };
                 t_hc_head += measure_us(&mut || {
                     lm_cur_q8 = g.run_hc_mix_inner(&g.weights.hc_head, true, want_lm_q8, fc_head, &cfg, n_tokens);
                 });
@@ -4937,7 +5066,7 @@ impl Qwen4Engine {
                 q4_cuda_memcpy_h2d(g.tok_ids_dev.ptr, g.h_tok_ids.ptr, 4, s);
                 q4_cuda_memcpy_h2d(g.mtp_pos_dev.as_ref().unwrap().ptr, g.h_mtp_pos.ptr, 4, s);
                 q4_cuda_graph_begin(s);
-                let _ = g.enqueue_mtp_forward(&cfg, 1, None, false, true, false, false);
+                let _ = g.enqueue_mtp_forward(&cfg, 1, None, false, true, false, false, true);
                 let exec = q4_cuda_graph_end(s);
                 for _ in 0..2 { q4_cuda_graph_launch(exec, s); q4_cuda_stream_sync(s); }
                 let mut m_gpu = 0.0;

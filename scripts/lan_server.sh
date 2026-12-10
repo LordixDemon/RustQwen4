@@ -14,6 +14,14 @@ DEFAULT_MTP_DRAFT=2
 CUDA_DEV_PREFIX=""
 
 case "$PROFILE" in
+  unbound_moe_bf16_2gpu|unbound_bf16_2gpu|coder_bf16_2gpu)
+    MODEL="$MODELS_DIR/unbound-v1.2-bf16/Qwen4-35B-A3B-Unbound-v1.2-MoE-from-BF16.nvfp4"
+    MTP=""
+    MMPROJ="$MODELS_DIR/unbound-v1.2-bf16/mmproj-BF16.gguf"
+    DEFAULT_GPUS=2
+    DEFAULT_MAX_SEQ=393216
+    DEFAULT_MTP_DRAFT=3
+    ;;
   unbound_nvfp4_1gpu|unbound_1gpu|unbound|coder|coder_1gpu)
     MODEL="$MODELS_DIR/unbound-v1.2-q8/Qwen4-35B-A3B-Unbound-v1.2.nvfp4"
     MTP=""
@@ -126,7 +134,7 @@ case "$PROFILE" in
     DEFAULT_MTP_DRAFT=3
     ;;
   *)
-    echo "Unknown QWEN4_PROFILE='$PROFILE' (use unbound_nvfp4_1gpu, unbound_nvfp4_2gpu, unbound_q8_2gpu, unbound_q8_1gpu, sc117_nvfp4_1gpu, sc117_nvfp4_2gpu, sc117_ud_q8_2gpu, ud_iq4_xs_1gpu, ud_iq4_xs_q8mtp_1gpu, nvfp4_1gpu, ud_q4_k_xl_1gpu, ud_q4_k_xl, or nvfp4_uncensored)" >&2
+    echo "Unknown QWEN4_PROFILE='$PROFILE' (use unbound_moe_bf16_2gpu, unbound_nvfp4_1gpu, unbound_nvfp4_2gpu, unbound_q8_2gpu, unbound_q8_1gpu, sc117_nvfp4_1gpu, sc117_nvfp4_2gpu, sc117_ud_q8_2gpu, ud_iq4_xs_1gpu, ud_iq4_xs_q8mtp_1gpu, nvfp4_1gpu, ud_q4_k_xl_1gpu, ud_q4_k_xl, or nvfp4_uncensored)" >&2
     exit 1
     ;;
 esac

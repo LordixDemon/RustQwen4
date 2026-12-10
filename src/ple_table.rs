@@ -36,22 +36,10 @@ impl PleTable {
         }
         let row_bytes = info.ggml_type.nbytes(head_dim);
         let ple_mmap = Arc::clone(&shards[info.shard_idx]);
-        let ple_off = info.data_offset;
-        let ple_len = info.nbytes;
-        // Pre-warm PLE shard in host DDR5 page cache asynchronously to prevent cold-token NVMe page faults
-        let warm_mmap = Arc::clone(&ple_mmap);
-        std::thread::spawn(move || {
-            #[cfg(unix)]
-            let _ = warm_mmap.advise_range(memmap2::Advice::WillNeed, ple_off, ple_len);
-            let end = (ple_off + ple_len).min(warm_mmap.len());
-            let mut acc: u64 = 0;
-            let mut off = ple_off;
-            while off < end {
-                acc = acc.wrapping_add(warm_mmap[off] as u64);
-                off += 4096;
-            }
-            std::hint::black_box(acc);
-        });
+        #[cfg(unix)]
+        {
+            let _ = ple_mmap.advise_range(memmap2::Advice::WillNeed, info.data_offset, info.nbytes);
+        }
         Ok(Some(Self {
             mmap: ple_mmap,
             data_offset: info.data_offset,
