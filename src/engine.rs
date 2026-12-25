@@ -348,6 +348,83 @@ impl ThinkingControl {
             && remaining <= self.answer_reserve_tokens + self.force_close_tokens.len();
         hit_cap || hit_reserve
     }
+
+    /// Strengthen `<think>` control when a cross-turn repeated tool-call loop is detected.
+    /// Does not alter the prompt prefix (preserves 99%+ KV cache hits) and forces the model
+    /// to reflect on the prior tool output/error before emitting another tool call.
+    pub fn apply_loop_breaker(
+        &mut self,
+        tokenizer: &crate::tokenizer::Qwen4Tokenizer,
+        tool_name: &str,
+        hard: bool,
+    ) {
+        if !self.start_in_thinking || self.think_end_id.is_none() {
+            return;
+        }
+        let target = if tool_name.is_empty() {
+            "the same tool".to_string()
+        } else {
+            format!("`{}`", tool_name)
+        };
+        let prompt_en = if hard {
+            format!(
+                "\nSTOP — I am stuck repeating {} with the same arguments and making no progress. I must NOT call it the same way again. Let me read the last tool output/error carefully and either use a different approach or stop calling tools and explain the issue to the user:\n",
+                target
+            )
+        } else {
+            format!(
+                "\nWait — I already called {} with identical arguments multiple times. Let me carefully inspect the last tool output/error and change my parameters or approach instead of repeating the same call:\n",
+                target
+            )
+        };
+        let prompt_ru = if hard {
+            format!(
+                "\nСТОП — я зациклился и повторяю вызов {} с теми же аргументами без прогресса. Нельзя повторять этот вызов снова. Внимательно прочитаю последний вывод/ошибку инструмента и либо сменю подход, либо остановлюсь и объясню проблему пользователю:\n",
+                target
+            )
+        } else {
+            format!(
+                "\nПодожди — я уже несколько раз вызвал {} с одинаковыми аргументами. Внимательно проверю последний вывод/ошибку инструмента и изменю параметры или подход вместо повторения:\n",
+                target
+            )
+        };
+        let tok_en = tokenizer.encode(&prompt_en, false);
+        let tok_ru = tokenizer.encode(&prompt_ru, false);
+        if !tok_en.is_empty() {
+            self.pass_continuations.insert(0, tok_en);
+        }
+        if !tok_ru.is_empty() {
+            self.pass_continuations_ru.insert(0, tok_ru);
+        }
+        self.min_thinking_tokens = self.min_thinking_tokens.max(if hard { 96 } else { 48 });
+        self.max_extensions = self.max_extensions.max(2);
+        if hard {
+            self.ultra_passes = self.ultra_passes.max(1);
+        }
+    }
+
+    /// Guard against inherited `<think></think>` imitation spirals when `effort >= high`:
+    /// if several consecutive prior turns had empty thinking, intercept a premature `</think>`
+    /// at token 0 once so reasoning resumes cleanly.
+    pub fn apply_anti_empty_think_guard(&mut self, tokenizer: &crate::tokenizer::Qwen4Tokenizer) {
+        if !self.start_in_thinking || self.think_end_id.is_none() {
+            return;
+        }
+        if self.pass_continuations.is_empty() {
+            let tok_en = tokenizer.encode("\nLet me carefully think through the next step:\n", false);
+            if !tok_en.is_empty() {
+                self.pass_continuations.push(tok_en);
+            }
+        }
+        if self.pass_continuations_ru.is_empty() {
+            let tok_ru = tokenizer.encode("\nВнимательно продумаю следующий шаг:\n", false);
+            if !tok_ru.is_empty() {
+                self.pass_continuations_ru.push(tok_ru);
+            }
+        }
+        self.min_thinking_tokens = self.min_thinking_tokens.max(16);
+        self.max_extensions = self.max_extensions.max(1);
+    }
 }
 
 struct PrefixCheckpoint {
@@ -4295,7 +4372,7 @@ impl Qwen4Engine {
                 && thinking_ctrl
                     .map(|c| {
                         c.should_extend(think_tokens, generated.len(), max_tokens, think_extensions)
-                            && self.pos + c.continuation_for(think_extensions).len() + 2
+                            && self.pos + c.continuation_for_context(think_extensions, &generated).len() + 2
                                 < self.opts.max_seq
                     })
                     .unwrap_or(false);

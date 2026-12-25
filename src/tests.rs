@@ -2582,6 +2582,244 @@ fn test_sse_stream_splitter_reasoning_and_tool_calls() {
 }
 
 #[test]
+fn test_schema_aware_tool_calling_and_order_preservation() {
+    use crate::server::{
+        extract_qwen4_tool_calls_with_tools, render_qwen4_tool_call_body, SseDelta,
+        SseStreamSplitter,
+    };
+
+    let tools = vec![
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "write_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "content": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+                        "mode": { "type": ["string", "null"] },
+                        "retries": { "type": "integer" },
+                        "dry_run": { "type": "boolean" },
+                        "meta": { "type": "object" }
+                    }
+                }
+            }
+        }),
+    ];
+
+    // Parameter values include JSON object, quoted string, boolean, integer, and literal XML tags!
+    let sample = "\n<tool_call>\n<function=write_file>\n\
+        <parameter=path>\nconfig.json\n</parameter>\n\
+        <parameter=content>\n{\"port\": 8080, \"tag\": \"</parameter></function></tool_call>\"}\n</parameter>\n\
+        <parameter=mode>\n\"0644\"\n</parameter>\n\
+        <parameter=retries>\n3\n</parameter>\n\
+        <parameter=dry_run>\ntrue\n</parameter>\n\
+        <parameter=meta>\n{\"ok\":true}\n</parameter>\n\
+        </function>\n</tool_call>";
+
+    let (clean, calls) =
+        extract_qwen4_tool_calls_with_tools(sample, Some(&tools), "call_q4_abc_7", 0);
+    assert!(clean.is_empty(), "expected empty clean text, got {:?}", clean);
+    let calls = calls.expect("expected parsed tool call");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["id"], "call_q4_abc_7_1");
+    assert_eq!(calls[0]["function"]["name"], "write_file");
+
+    // Verify exact parameter key insertion order (non-alphabetical: path before content before mode...)
+    let raw_args = calls[0]["function"]["arguments"].as_str().unwrap();
+    let pos_path = raw_args.find("\"path\"").unwrap();
+    let pos_content = raw_args.find("\"content\"").unwrap();
+    let pos_mode = raw_args.find("\"mode\"").unwrap();
+    let pos_retries = raw_args.find("\"retries\"").unwrap();
+    assert!(pos_path < pos_content && pos_content < pos_mode && pos_mode < pos_retries);
+
+    // Verify schema-aware types: JSON-in-string & quoted string stay strings; int/bool/object parse cleanly
+    let parsed: serde_json::Value = serde_json::from_str(raw_args).unwrap();
+    assert_eq!(parsed["path"], serde_json::Value::String("config.json".into()));
+    assert_eq!(
+        parsed["content"],
+        serde_json::Value::String(
+            "{\"port\": 8080, \"tag\": \"</parameter></function></tool_call>\"}".into()
+        )
+    );
+    assert_eq!(parsed["mode"], serde_json::Value::String("\"0644\"".into()));
+    assert_eq!(parsed["retries"], serde_json::json!(3));
+    assert_eq!(parsed["dry_run"], serde_json::json!(true));
+    assert_eq!(parsed["meta"], serde_json::json!({"ok": true}));
+
+    // Verify round-trip body preserves exact original parameter order (critical for prefix cache!)
+    let body = render_qwen4_tool_call_body(&calls[0]);
+    let b_path = body.find("<parameter=path>").unwrap();
+    let b_content = body.find("<parameter=content>").unwrap();
+    let b_mode = body.find("<parameter=mode>").unwrap();
+    assert!(b_path < b_content && b_content < b_mode);
+
+    // Verify SSE streaming splitter matches non-streaming behavior on embedded tags & leading newline!
+    let mut sp = SseStreamSplitter::new_with_tools(
+        true,
+        true,
+        Some(tools.clone()),
+        "call_q4_abc_8".to_string(),
+    );
+    let mut sse_content = String::new();
+    let mut sse_calls = Vec::new();
+    let stream_text = format!("</think>\n{}", sample);
+    for ch in stream_text.as_bytes().chunks(7) {
+        let piece = std::str::from_utf8(ch).unwrap();
+        for d in sp.push(piece) {
+            match d {
+                SseDelta::Content(c) => sse_content.push_str(&c),
+                SseDelta::ToolCall { index, id, name, arguments } => {
+                    sse_calls.push((index, id, name, arguments));
+                }
+                SseDelta::Reasoning(_) => {}
+            }
+        }
+    }
+    for d in sp.finish() {
+        match d {
+            SseDelta::Content(c) => sse_content.push_str(&c),
+            SseDelta::ToolCall { index, id, name, arguments } => {
+                sse_calls.push((index, id, name, arguments));
+            }
+            SseDelta::Reasoning(_) => {}
+        }
+    }
+    assert!(sse_content.is_empty(), "leading newline before <tool_call> should not emit content, got {:?}", sse_content);
+    assert_eq!(sse_calls.len(), 1);
+    assert_eq!(sse_calls[0].1, "call_q4_abc_8_1");
+    assert_eq!(sse_calls[0].2, "write_file");
+    assert_eq!(sse_calls[0].3, raw_args);
+}
+
+#[test]
+fn test_tool_result_reordering_reasoning_cache_and_loop_detector() {
+    use crate::server::{
+        detect_tool_call_loop, reorder_tool_message_indices, ChatContent, ChatMessage,
+        ReasoningCache, ToolLoopLevel,
+    };
+
+    let mk_user = |txt: &str| ChatMessage {
+        role: "user".into(),
+        content: Some(ChatContent::Text(txt.into())),
+        reasoning_content: None,
+        reasoning: None,
+        tool_calls: None,
+        tool_call_id: None,
+        id: None,
+    };
+    let mk_asst_tc = |calls: Vec<serde_json::Value>| ChatMessage {
+        role: "assistant".into(),
+        content: Some(ChatContent::Text(String::new())),
+        reasoning_content: None,
+        reasoning: None,
+        tool_calls: Some(calls),
+        tool_call_id: None,
+        id: None,
+    };
+    let mk_tool = |cid: &str, txt: &str| ChatMessage {
+        role: "tool".into(),
+        content: Some(ChatContent::Text(txt.into())),
+        reasoning_content: None,
+        reasoning: None,
+        tool_calls: None,
+        tool_call_id: Some(cid.into()),
+        id: None,
+    };
+    let tc = |id: &str, name: &str, args: &str| {
+        serde_json::json!({
+            "id": id,
+            "type": "function",
+            "function": { "name": name, "arguments": args }
+        })
+    };
+
+    // 1. Out-of-order parallel tool results are reordered to match assistant tool_calls order
+    let msgs = vec![
+        mk_user("Check both files"),
+        mk_asst_tc(vec![
+            tc("call_a", "read_file", r#"{"path":"a.rs"}"#),
+            tc("call_b", "read_file", r#"{"path":"b.rs"}"#),
+        ]),
+        mk_tool("call_b", "contents of b"),
+        mk_tool("call_a", "contents of a"),
+    ];
+    let order = reorder_tool_message_indices(&msgs);
+    assert_eq!(order, vec![0, 1, 3, 2]);
+
+    // 2. ReasoningCache restores thinking even if client reorders JSON args or changes tool_call id
+    let mut rcache = ReasoningCache::new(32);
+    let stored_tc = vec![tc("call_q4_1_1", "edit", r#"{"path":"x.rs","old":"a"}"#)];
+    let k_store = ReasoningCache::key_for_turn(Some(&msgs[0]), "", Some(&stored_tc));
+    rcache.insert(k_store, "  Need to edit x.rs first.  ");
+    let client_echo_tc = vec![tc("client_rewritten_id", "edit", r#"{ "old" : "a", "path" : "x.rs" }"#)];
+    let k_lookup = ReasoningCache::key_for_turn(Some(&msgs[0]), "", Some(&client_echo_tc));
+    assert_eq!(rcache.get(k_lookup), Some("Need to edit x.rs first."));
+
+    // 3. Legitimate varied multi-step coding workflow does NOT trigger loop detector
+    let normal_msgs = vec![
+        mk_user("Fix the bug"),
+        mk_asst_tc(vec![tc("c1", "read_file", r#"{"path":"a.rs"}"#)]),
+        mk_tool("c1", "code"),
+        mk_asst_tc(vec![tc("c2", "edit", r#"{"path":"a.rs","old":"1","new":"2"}"#)]),
+        mk_tool("c2", "ok"),
+        mk_asst_tc(vec![tc("c3", "bash", r#"{"cmd":"cargo test"}"#)]),
+        mk_tool("c3", "1 failed"),
+        mk_asst_tc(vec![tc("c4", "edit", r#"{"path":"a.rs","old":"2","new":"3"}"#)]),
+        mk_tool("c4", "ok"),
+        mk_asst_tc(vec![tc("c5", "bash", r#"{"cmd":"cargo test"}"#)]),
+        mk_tool("c5", "ok"),
+    ];
+    let normal_ord = reorder_tool_message_indices(&normal_msgs);
+    assert_eq!(detect_tool_call_loop(&normal_msgs, &normal_ord).level, ToolLoopLevel::None);
+
+    // 4. Period-1 identical repeats: 3 -> Soft, 5 -> Hard
+    let mut loop_msgs = vec![mk_user("Run edit")];
+    for i in 0..3 {
+        loop_msgs.push(mk_asst_tc(vec![tc(&format!("c{}", i), "edit", r#"{"path":"a.rs","old":"x"}"#)]));
+        loop_msgs.push(mk_tool(&format!("c{}", i), "validation error"));
+    }
+    let ord3 = reorder_tool_message_indices(&loop_msgs);
+    let info3 = detect_tool_call_loop(&loop_msgs, &ord3);
+    assert_eq!(info3.level, ToolLoopLevel::Soft);
+    assert_eq!(info3.tool_name, "edit");
+    assert_eq!(info3.consecutive_same, 3);
+
+    for i in 3..5 {
+        loop_msgs.push(mk_asst_tc(vec![tc(&format!("c{}", i), "edit", r#"{"path":"a.rs","old":"x"}"#)]));
+        loop_msgs.push(mk_tool(&format!("c{}", i), "validation error"));
+    }
+    let ord5 = reorder_tool_message_indices(&loop_msgs);
+    assert_eq!(detect_tool_call_loop(&loop_msgs, &ord5).level, ToolLoopLevel::Hard);
+
+    // 5. Burst-cycle loop (A,A,A, B,B,B -> Soft; + A,A,A,B -> Hard)
+    let mut cycle_msgs = vec![mk_user("Do work")];
+    for i in 0..3 {
+        cycle_msgs.push(mk_asst_tc(vec![tc(&format!("a{}", i), "toolA", r#"{"k":"1"}"#)]));
+        cycle_msgs.push(mk_tool(&format!("a{}", i), "err"));
+    }
+    for i in 0..3 {
+        cycle_msgs.push(mk_asst_tc(vec![tc(&format!("b{}", i), "toolB", r#"{"k":"2"}"#)]));
+        cycle_msgs.push(mk_tool(&format!("b{}", i), "err"));
+    }
+    let ord_c6 = reorder_tool_message_indices(&cycle_msgs);
+    assert_eq!(detect_tool_call_loop(&cycle_msgs, &ord_c6).level, ToolLoopLevel::Soft);
+
+    for i in 0..4 {
+        cycle_msgs.push(mk_asst_tc(vec![tc(&format!("a2_{}", i), "toolA", r#"{"k":"1"}"#)]));
+        cycle_msgs.push(mk_tool(&format!("a2_{}", i), "err"));
+    }
+    let ord_c10 = reorder_tool_message_indices(&cycle_msgs);
+    assert_eq!(detect_tool_call_loop(&cycle_msgs, &ord_c10).level, ToolLoopLevel::Hard);
+
+    // 6. New user turn resets loop detection cleanly
+    cycle_msgs.push(mk_user("Try a different file instead"));
+    let ord_reset = reorder_tool_message_indices(&cycle_msgs);
+    assert_eq!(detect_tool_call_loop(&cycle_msgs, &ord_reset).level, ToolLoopLevel::None);
+}
+
+#[test]
 fn test_gqa8_attention_parity_decode_and_prefill() {
     use half::f16;
     use rand::{Rng, SeedableRng, rngs::StdRng};

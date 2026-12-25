@@ -6,11 +6,12 @@ use crate::vision::{
 };
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
@@ -40,11 +41,11 @@ impl ImageUrlField {
 }
 
 #[derive(Deserialize)]
-struct ContentPartObj {
+pub(crate) struct ContentPartObj {
     #[serde(rename = "type", default)]
-    kind: String,
+    pub(crate) kind: String,
     #[serde(default)]
-    text: Option<String>,
+    pub(crate) text: Option<String>,
     #[serde(default)]
     image_url: Option<ImageUrlField>,
     #[serde(default)]
@@ -53,32 +54,45 @@ struct ContentPartObj {
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum ContentPartItem {
+pub(crate) enum ContentPartItem {
     Str(String),
     Obj(ContentPartObj),
 }
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum ChatContent {
+pub(crate) enum ChatContent {
     Text(String),
     Parts(Vec<ContentPartItem>),
 }
 
 #[derive(Deserialize)]
-struct ChatMessage {
-    role: String,
+pub(crate) struct ChatMessage {
+    pub(crate) role: String,
     #[serde(default)]
-    content: Option<ChatContent>,
+    pub(crate) content: Option<ChatContent>,
     #[serde(default)]
-    reasoning_content: Option<String>,
+    pub(crate) reasoning_content: Option<String>,
     #[serde(default)]
-    reasoning: Option<String>,
+    pub(crate) reasoning: Option<String>,
     #[serde(default)]
-    tool_calls: Option<Vec<serde_json::Value>>,
+    pub(crate) tool_calls: Option<Vec<serde_json::Value>>,
     #[serde(default)]
-    #[allow(dead_code)]
-    tool_call_id: Option<String>,
+    pub(crate) tool_call_id: Option<String>,
+    #[serde(default)]
+    pub(crate) id: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct ChatTemplateKwargs {
+    #[serde(default)]
+    enable_thinking: Option<bool>,
+    #[serde(default)]
+    thinking: Option<bool>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    preserve_thinking: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -103,7 +117,11 @@ struct ChatRequest {
     #[serde(default)]
     top_k: Option<usize>,
     #[serde(default)]
+    min_p: Option<f32>,
+    #[serde(default)]
     presence_penalty: Option<f32>,
+    #[serde(default)]
+    seed: Option<u64>,
     #[serde(default)]
     thinking: Option<bool>,
     #[serde(default)]
@@ -120,6 +138,8 @@ struct ChatRequest {
     max_thinking_tokens: Option<usize>,
     #[serde(default)]
     preserve_thinking: Option<bool>,
+    #[serde(default)]
+    chat_template_kwargs: Option<ChatTemplateKwargs>,
     #[serde(default)]
     tools: Option<Vec<serde_json::Value>>,
     #[serde(default)]
@@ -267,6 +287,7 @@ struct StatusResponse {
 
 struct SharedState {
     started_at: Instant,
+    session_nonce: u32,
     busy: AtomicBool,
     req_counter: AtomicU64,
     engine_info: EngineInfo,
@@ -283,6 +304,7 @@ enum JobReply {
 }
 
 struct InferenceJob {
+    seq: u64,
     id: String,
     req: ChatRequest,
     reply: JobReply,
@@ -341,7 +363,352 @@ pub fn split_thinking(text: &str) -> (Option<String>, String) {
     }
 }
 
+/// Deserializer that preserves JSON object key insertion order without requiring `indexmap`.
+struct OrderedJsonObject(Vec<(String, serde_json::Value)>);
+
+impl<'de> Deserialize<'de> for OrderedJsonObject {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = OrderedJsonObject;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<OrderedJsonObject, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut pairs = Vec::new();
+                while let Some((k, v)) = map.next_entry::<String, serde_json::Value>()? {
+                    pairs.push((k, v));
+                }
+                Ok(OrderedJsonObject(pairs))
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+fn serialize_ordered_json_object(pairs: &[(String, serde_json::Value)]) -> String {
+    let mut out = String::with_capacity(64);
+    out.push('{');
+    for (i, (k, v)) in pairs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        if let Ok(ks) = serde_json::to_string(k) {
+            out.push_str(&ks);
+        } else {
+            out.push_str("\"\"");
+        }
+        out.push(':');
+        if let Ok(vs) = serde_json::to_string(v) {
+            out.push_str(&vs);
+        } else {
+            out.push_str("null");
+        }
+    }
+    out.push('}');
+    out
+}
+
+fn parse_ordered_tool_args(args_val: Option<&serde_json::Value>) -> Vec<(String, serde_json::Value)> {
+    match args_val {
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Vec::new();
+            }
+            if let Ok(OrderedJsonObject(pairs)) = serde_json::from_str::<OrderedJsonObject>(trimmed) {
+                return pairs;
+            }
+            if let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                let mut pairs = Vec::new();
+                for item in items {
+                    if let serde_json::Value::Object(m) = item {
+                        for (k, v) in m {
+                            pairs.push((k, v));
+                        }
+                    }
+                }
+                return pairs;
+            }
+            Vec::new()
+        }
+        Some(serde_json::Value::Object(m)) => {
+            m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        }
+        Some(serde_json::Value::Array(items)) => {
+            let mut pairs = Vec::new();
+            for item in items {
+                if let serde_json::Value::Object(m) = item {
+                    for (k, v) in m {
+                        pairs.push((k.clone(), v.clone()));
+                    }
+                }
+            }
+            pairs
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Infer JSON-Schema primitive/container type for a tool parameter (matches official `qwen4_detector.py`).
+fn schema_type(schema: &serde_json::Value) -> Option<&'static str> {
+    let obj = schema.as_object()?;
+    if let Some(direct) = obj.get("type") {
+        if let Some(s) = direct.as_str() {
+            return match s.to_ascii_lowercase().as_str() {
+                "string" => Some("string"),
+                "integer" => Some("integer"),
+                "number" => Some("number"),
+                "boolean" => Some("boolean"),
+                "object" => Some("object"),
+                "array" => Some("array"),
+                "null" => Some("null"),
+                _ => None,
+            };
+        }
+        if let Some(arr) = direct.as_array() {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    let low = s.to_ascii_lowercase();
+                    if low != "null" {
+                        return match low.as_str() {
+                            "string" => Some("string"),
+                            "integer" => Some("integer"),
+                            "number" => Some("number"),
+                            "boolean" => Some("boolean"),
+                            "object" => Some("object"),
+                            "array" => Some("array"),
+                            _ => None,
+                        };
+                    }
+                }
+            }
+            return Some("null");
+        }
+    }
+    for union_key in ["anyOf", "oneOf"] {
+        if let Some(choices) = obj.get(union_key).and_then(|v| v.as_array()) {
+            for choice in choices {
+                if let Some(t) = schema_type(choice) {
+                    if t != "null" {
+                        return Some(t);
+                    }
+                }
+            }
+        }
+    }
+    if obj.contains_key("properties") {
+        return Some("object");
+    }
+    if obj.contains_key("items") {
+        return Some("array");
+    }
+    if let Some(enum_vals) = obj.get("enum").and_then(|v| v.as_array()) {
+        let non_null: Vec<&serde_json::Value> = enum_vals.iter().filter(|v| !v.is_null()).collect();
+        if non_null.is_empty() {
+            return Some("null");
+        }
+        if non_null.iter().all(|v| v.is_string()) {
+            return Some("string");
+        }
+        if non_null.iter().all(|v| v.is_boolean()) {
+            return Some("boolean");
+        }
+        if non_null.iter().all(|v| v.is_i64() || v.is_u64()) {
+            return Some("integer");
+        }
+        if non_null.iter().all(|v| v.is_number()) {
+            return Some("number");
+        }
+    }
+    None
+}
+
+/// Decode a Qwen4 XML parameter body respecting the tool's JSON Schema (matches official `qwen4_detector.py`).
+/// Critically, parameters declared `"type": "string"` are NEVER JSON-coerced (so JSON files, `"quoted"`,
+/// `"true"`, `"123"`, etc. remain intact strings instead of triggering client validation errors).
+fn decode_tool_param_value(raw: &str, schema: Option<&serde_json::Value>) -> serde_json::Value {
+    let kind = schema.and_then(schema_type);
+    if kind == Some("string") {
+        return serde_json::Value::String(raw.to_string());
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return serde_json::Value::String(raw.to_string());
+    };
+    match kind {
+        Some("integer") => {
+            if val.is_i64() || val.is_u64() {
+                val
+            } else if let Some(f) = val.as_f64() {
+                if f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64 {
+                    serde_json::Value::from(f as i64)
+                } else {
+                    serde_json::Value::String(raw.to_string())
+                }
+            } else {
+                serde_json::Value::String(raw.to_string())
+            }
+        }
+        Some("number") => {
+            if val.is_number() {
+                val
+            } else {
+                serde_json::Value::String(raw.to_string())
+            }
+        }
+        Some("boolean") => {
+            if val.is_boolean() {
+                val
+            } else {
+                serde_json::Value::String(raw.to_string())
+            }
+        }
+        Some("object") => {
+            if val.is_object() {
+                val
+            } else {
+                serde_json::Value::String(raw.to_string())
+            }
+        }
+        Some("array") => {
+            if val.is_array() {
+                val
+            } else {
+                serde_json::Value::String(raw.to_string())
+            }
+        }
+        Some("null") => {
+            if val.is_null() {
+                serde_json::Value::Null
+            } else {
+                serde_json::Value::String(raw.to_string())
+            }
+        }
+        _ => val,
+    }
+}
+
+fn find_tool_param_schemas<'a>(
+    fn_name: &str,
+    tools: Option<&'a [serde_json::Value]>,
+) -> Option<&'a serde_json::Map<String, serde_json::Value>> {
+    for tool in tools? {
+        let func = if tool.get("type").and_then(|v| v.as_str()) == Some("function") {
+            tool.get("function")
+        } else if tool.get("function").is_some() {
+            tool.get("function")
+        } else {
+            Some(tool)
+        };
+        let Some(func) = func else { continue };
+        if func.get("name").and_then(|v| v.as_str()) != Some(fn_name) {
+            continue;
+        }
+        if let Some(props) = func
+            .get("parameters")
+            .and_then(|p| p.get("properties"))
+            .and_then(|p| p.as_object())
+        {
+            return Some(props);
+        }
+        return None;
+    }
+    None
+}
+
+/// Find the closing `</parameter>` tag for a parameter value, preferring tags that are cleanly
+/// followed by another `<parameter=` or end-of-function so literal `</parameter>` inside code values
+/// does not prematurely truncate the argument.
+fn find_parameter_end(val_all: &str) -> Option<usize> {
+    const CLOSE: &str = "</parameter>";
+    let mut first_any = None;
+    let mut search_from = 0usize;
+    while let Some(rel) = val_all[search_from..].find(CLOSE) {
+        let pos = search_from + rel;
+        if first_any.is_none() {
+            first_any = Some(pos);
+        }
+        let after = val_all[pos + CLOSE.len()..].trim_start_matches(['\r', '\n', ' ', '\t']);
+        if after.is_empty() || after.starts_with("<parameter=") {
+            return Some(pos);
+        }
+        search_from = pos + CLOSE.len();
+    }
+    first_any
+}
+
+/// Find the closing `</tool_call>` tag that actually terminates a `<function=...>...</function>` block,
+/// ignoring literal `</tool_call>` strings embedded inside code/parameter values.
+fn find_tool_call_end(after_start: &str, allow_fallback: bool) -> Option<usize> {
+    const CLOSE: &str = "</tool_call>";
+    let mut first_any = None;
+    let mut first_fn_close = None;
+    let mut search_from = 0usize;
+    while let Some(rel) = after_start[search_from..].find(CLOSE) {
+        let pos = search_from + rel;
+        if first_any.is_none() {
+            first_any = Some(pos);
+        }
+        let before = &after_start[..pos];
+        let has_fn_close = before.trim_end().ends_with("</function>");
+        if has_fn_close {
+            if first_fn_close.is_none() {
+                first_fn_close = Some(pos);
+            }
+            let has_newline_framing =
+                before.ends_with("</function>\n") || before.ends_with("</function>\r\n");
+            let tail = after_start[pos + CLOSE.len()..].trim_start_matches(['\r', '\n', ' ', '\t']);
+            let tail_before_next_call = match tail.find("<tool_call>") {
+                Some(next_open) => &tail[..next_open],
+                None => tail,
+            };
+            let tail_ok = tail.is_empty()
+                || tail.starts_with("<tool_call>")
+                || !tail_before_next_call.contains("</function>");
+            if has_newline_framing && tail_ok {
+                return Some(pos);
+            }
+        }
+        search_from = pos + CLOSE.len();
+    }
+    if allow_fallback {
+        first_fn_close.or(first_any)
+    } else {
+        None
+    }
+}
+
+/// Format the inner `<function=...><parameter=...>...</function>\n` body of a single tool call
+/// (data segment between `<tool_call>\n` and `</tool_call>`, matching official `encoding_qwen4.py`).
+pub(crate) fn render_qwen4_tool_call_body(tc: &serde_json::Value) -> String {
+    let func = tc.get("function").unwrap_or(tc);
+    let name = func.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let mut body = String::new();
+    body.push_str("<function=");
+    body.push_str(name);
+    body.push_str(">\n");
+    for (k, v) in parse_ordered_tool_args(func.get("arguments")) {
+        body.push_str("<parameter=");
+        body.push_str(&k);
+        body.push_str(">\n");
+        match v {
+            serde_json::Value::String(sv) => body.push_str(&sv),
+            other => body.push_str(&other.to_string()),
+        }
+        body.push_str("\n</parameter>\n");
+    }
+    body.push_str("</function>\n");
+    body
+}
+
 /// Render OpenAI `tools` JSON array in Qwen4's exact `<tools>...</tools>` schema.
+#[cfg(test)]
 pub(crate) fn render_qwen4_tools(tools: &[serde_json::Value]) -> String {
     let mut out = String::from(
         "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
@@ -370,50 +737,26 @@ pub(crate) fn render_qwen4_tools(tools: &[serde_json::Value]) -> String {
     out
 }
 
-fn render_qwen4_tool_calls(tool_calls: &[serde_json::Value]) -> String {
-    let mut out = String::new();
-    for tc in tool_calls {
-        let func = tc.get("function").unwrap_or(tc);
-        let name = func.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        out.push_str("<tool_call>\n<function=");
-        out.push_str(name);
-        out.push_str(">\n");
-        let args_val = func.get("arguments");
-        let parsed_map: Option<serde_json::Map<String, serde_json::Value>> = match args_val {
-            Some(serde_json::Value::Object(m)) => Some(m.clone()),
-            Some(serde_json::Value::String(s)) => serde_json::from_str(s).ok(),
-            _ => None,
-        };
-        if let Some(map) = parsed_map {
-            for (k, v) in map {
-                out.push_str("<parameter=");
-                out.push_str(&k);
-                out.push_str(">\n");
-                match v {
-                    serde_json::Value::String(sv) => out.push_str(&sv),
-                    other => out.push_str(&other.to_string()),
-                }
-                out.push_str("\n</parameter>\n");
-            }
-        }
-        out.push_str("</function>\n</tool_call>");
-    }
-    out
-}
-
-/// Extract Qwen4 `<tool_call><function=...>...</function></tool_call>` blocks into OpenAI `tool_calls`.
-pub(crate) fn extract_qwen4_tool_calls(content: &str) -> (String, Option<Vec<serde_json::Value>>) {
+/// Extract Qwen4 `<tool_call><function=...>...</function></tool_call>` blocks into OpenAI `tool_calls`
+/// using optional JSON-Schema types from `tools`, preserving parameter insertion order, and emitting
+/// unique IDs prefixed by `id_prefix`.
+pub(crate) fn extract_qwen4_tool_calls_with_tools(
+    content: &str,
+    tools: Option<&[serde_json::Value]>,
+    id_prefix: &str,
+    start_idx: usize,
+) -> (String, Option<Vec<serde_json::Value>>) {
     if !content.contains("<tool_call>") {
         return (content.to_string(), None);
     }
     let mut calls = Vec::new();
     let mut clean = String::new();
     let mut rest = content;
-    let mut idx = 0usize;
+    let mut idx = start_idx;
     while let Some(start) = rest.find("<tool_call>") {
         clean.push_str(&rest[..start]);
         let after_start = &rest[start + "<tool_call>".len()..];
-        let Some(end) = after_start.find("</tool_call>") else {
+        let Some(end) = find_tool_call_end(after_start, true) else {
             clean.push_str(&rest[start..]);
             rest = "";
             break;
@@ -425,36 +768,48 @@ pub(crate) fn extract_qwen4_tool_calls(content: &str) -> (String, Option<Vec<ser
                 let fn_name = after_fn[..gt].trim();
                 let fn_body_all = &after_fn[gt + 1..];
                 let fn_body = fn_body_all
-                    .find("</function>")
+                    .rfind("</function>")
                     .map(|p| &fn_body_all[..p])
                     .unwrap_or(fn_body_all);
-                let mut args = serde_json::Map::new();
+                let param_schemas = find_tool_param_schemas(fn_name, tools);
+                let mut ordered_args: Vec<(String, serde_json::Value)> = Vec::new();
                 let mut p_rest = fn_body;
                 while let Some(p_start) = p_rest.find("<parameter=") {
                     let after_p = &p_rest[p_start + "<parameter=".len()..];
                     let Some(p_gt) = after_p.find('>') else { break; };
                     let p_name = after_p[..p_gt].trim().to_string();
                     let val_all = &after_p[p_gt + 1..];
-                    let Some(p_end) = val_all.find("</parameter>") else { break; };
-                    let raw_val = val_all[..p_end]
-                        .strip_prefix('\n')
-                        .unwrap_or(&val_all[..p_end]);
-                    let raw_val = raw_val.strip_suffix('\n').unwrap_or(raw_val);
-                    let json_val = serde_json::from_str::<serde_json::Value>(raw_val)
-                        .unwrap_or_else(|_| serde_json::Value::String(raw_val.to_string()));
-                    args.insert(p_name, json_val);
+                    let Some(p_end) = find_parameter_end(val_all) else { break; };
+                    let raw_slice = &val_all[..p_end];
+                    let raw_val = raw_slice
+                        .strip_prefix("\r\n")
+                        .or_else(|| raw_slice.strip_prefix('\n'))
+                        .unwrap_or(raw_slice);
+                    let raw_val = raw_val
+                        .strip_suffix("\r\n")
+                        .or_else(|| raw_val.strip_suffix('\n'))
+                        .unwrap_or(raw_val);
+                    let p_schema = param_schemas.and_then(|m| m.get(&p_name));
+                    let json_val = decode_tool_param_value(raw_val, p_schema);
+                    if let Some(existing) = ordered_args.iter_mut().find(|(k, _)| k == &p_name) {
+                        existing.1 = json_val;
+                    } else {
+                        ordered_args.push((p_name, json_val));
+                    }
                     p_rest = &val_all[p_end + "</parameter>".len()..];
                 }
-                idx += 1;
-                let args_str = serde_json::Value::Object(args).to_string();
-                calls.push(serde_json::json!({
-                    "id": format!("call_qwen4_{}", idx),
-                    "type": "function",
-                    "function": {
-                        "name": fn_name,
-                        "arguments": args_str
-                    }
-                }));
+                if !fn_name.is_empty() {
+                    idx += 1;
+                    let args_str = serialize_ordered_json_object(&ordered_args);
+                    calls.push(serde_json::json!({
+                        "id": format!("{}_{}", id_prefix, idx),
+                        "type": "function",
+                        "function": {
+                            "name": fn_name,
+                            "arguments": args_str
+                        }
+                    }));
+                }
             }
         }
         rest = &after_start[end + "</tool_call>".len()..];
@@ -465,6 +820,12 @@ pub(crate) fn extract_qwen4_tool_calls(content: &str) -> (String, Option<Vec<ser
     } else {
         (clean.trim().to_string(), Some(calls))
     }
+}
+
+/// Extract Qwen4 `<tool_call><function=...>...</function></tool_call>` blocks into OpenAI `tool_calls`.
+#[cfg(test)]
+pub(crate) fn extract_qwen4_tool_calls(content: &str) -> (String, Option<Vec<serde_json::Value>>) {
+    extract_qwen4_tool_calls_with_tools(content, None, "call_qwen4", 0)
 }
 
 /// Streaming OpenAI SSE event emitted by `SseStreamSplitter`.
@@ -488,19 +849,35 @@ pub(crate) struct SseStreamSplitter {
     in_tool_call: bool,
     buf: String,
     tool_buf: String,
+    tools: Option<Vec<serde_json::Value>>,
+    id_prefix: String,
     next_tool_index: usize,
+    emitted_content: bool,
     pub(crate) emitted_tool_calls: bool,
 }
 
 impl SseStreamSplitter {
+    #[cfg(test)]
     pub(crate) fn new(start_in_thinking: bool, parse_tools: bool) -> Self {
+        Self::new_with_tools(start_in_thinking, parse_tools, None, "call_qwen4".to_string())
+    }
+
+    pub(crate) fn new_with_tools(
+        start_in_thinking: bool,
+        parse_tools: bool,
+        tools: Option<Vec<serde_json::Value>>,
+        id_prefix: String,
+    ) -> Self {
         Self {
             in_thinking: start_in_thinking,
             parse_tools,
             in_tool_call: false,
             buf: String::new(),
             tool_buf: String::new(),
+            tools,
+            id_prefix,
             next_tool_index: 0,
+            emitted_content: false,
             emitted_tool_calls: false,
         }
     }
@@ -547,7 +924,9 @@ impl SseStreamSplitter {
                     self.buf.drain(..pos + END_TAG.len());
                     self.in_thinking = false;
                     // Trim a single leading newline right after `</think>` for crisp answer output
-                    if self.buf.starts_with('\n') {
+                    if self.buf.starts_with("\r\n") {
+                        self.buf.drain(..2);
+                    } else if self.buf.starts_with('\n') {
                         self.buf.remove(0);
                     }
                     continue;
@@ -566,30 +945,47 @@ impl SseStreamSplitter {
                 }
                 break;
             } else if self.in_tool_call {
+                const TC_START: &str = "<tool_call>";
                 const TC_END: &str = "</tool_call>";
-                if let Some(pos) = self.tool_buf.find(TC_END) {
+                let body_offset = if self.tool_buf.starts_with(TC_START) {
+                    TC_START.len()
+                } else {
+                    0
+                };
+                if let Some(rel_pos) = find_tool_call_end(&self.tool_buf[body_offset..], eof) {
+                    let pos = body_offset + rel_pos;
                     let block_end = pos + TC_END.len();
                     let block = self.tool_buf[..block_end].to_string();
                     let rest = self.tool_buf[block_end..].to_string();
                     self.tool_buf.clear();
                     self.in_tool_call = false;
 
-                    let (leftover, parsed_calls) = extract_qwen4_tool_calls(&block);
+                    let (leftover, parsed_calls) = extract_qwen4_tool_calls_with_tools(
+                        &block,
+                        self.tools.as_deref(),
+                        &self.id_prefix,
+                        self.next_tool_index,
+                    );
                     if let Some(calls) = parsed_calls {
                         for tc in calls {
                             let idx = self.next_tool_index;
                             self.next_tool_index += 1;
                             self.emitted_tool_calls = true;
+                            let id = tc["id"]
+                                .as_str()
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| format!("{}_{}", self.id_prefix, idx + 1));
                             let name = tc["function"]["name"].as_str().unwrap_or("").to_string();
                             let arguments = tc["function"]["arguments"].as_str().unwrap_or("{}").to_string();
                             out.push(SseDelta::ToolCall {
                                 index: idx,
-                                id: format!("call_qwen4_{}", idx + 1),
+                                id,
                                 name,
                                 arguments,
                             });
                         }
                     } else if !leftover.is_empty() {
+                        self.emitted_content = true;
                         out.push(SseDelta::Content(leftover));
                     }
                     if !rest.is_empty() {
@@ -598,19 +994,22 @@ impl SseStreamSplitter {
                     continue;
                 }
                 if eof && !self.tool_buf.is_empty() {
+                    self.emitted_content = true;
                     out.push(SseDelta::Content(std::mem::take(&mut self.tool_buf)));
                 }
                 break;
             } else {
                 if !self.parse_tools {
                     if !self.buf.is_empty() {
+                        self.emitted_content = true;
                         out.push(SseDelta::Content(std::mem::take(&mut self.buf)));
                     }
                     break;
                 }
                 const TC_START: &str = "<tool_call>";
                 if let Some(pos) = self.buf.find(TC_START) {
-                    if pos > 0 {
+                    if pos > 0 && (self.emitted_content || !self.buf[..pos].trim().is_empty()) {
+                        self.emitted_content = true;
                         out.push(SseDelta::Content(self.buf[..pos].to_string()));
                     }
                     self.tool_buf.push_str(&self.buf[pos..]);
@@ -619,21 +1018,373 @@ impl SseStreamSplitter {
                     continue;
                 }
                 if eof {
-                    if !self.buf.is_empty() {
+                    if !self.buf.is_empty()
+                        && (self.emitted_content || !self.emitted_tool_calls || !self.buf.trim().is_empty())
+                    {
+                        self.emitted_content = true;
                         out.push(SseDelta::Content(std::mem::take(&mut self.buf)));
+                    } else {
+                        self.buf.clear();
                     }
                     break;
                 }
                 let hold = Self::partial_tag_suffix_len(&self.buf, TC_START);
                 let emit_len = self.buf.len() - hold;
                 if emit_len > 0 {
-                    out.push(SseDelta::Content(self.buf[..emit_len].to_string()));
-                    self.buf.drain(..emit_len);
+                    // Do not emit pure leading whitespace before we know whether `<tool_call>` follows.
+                    if self.emitted_content || !self.buf[..emit_len].trim().is_empty() {
+                        self.emitted_content = true;
+                        out.push(SseDelta::Content(self.buf[..emit_len].to_string()));
+                        self.buf.drain(..emit_len);
+                    }
                 }
                 break;
             }
         }
     }
+}
+
+fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+fn fnv1a_sep(h: u64) -> u64 {
+    fnv1a_update(h, &[0xFF])
+}
+
+fn message_content_plain_text(content: &Option<ChatContent>) -> String {
+    match content {
+        None => String::new(),
+        Some(ChatContent::Text(s)) => s.clone(),
+        Some(ChatContent::Parts(parts)) => {
+            let mut out = String::new();
+            for p in parts {
+                match p {
+                    ContentPartItem::Str(s) => out.push_str(s),
+                    ContentPartItem::Obj(o) => {
+                        let is_img = matches!(
+                            o.kind.as_str(),
+                            "image_url" | "image" | "input_image"
+                        ) || o.image_url.is_some()
+                            || o.image.is_some();
+                        if is_img {
+                            out.push_str("<image>");
+                        } else if let Some(t) = &o.text {
+                            out.push_str(t);
+                        }
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
+fn message_has_media(content: &Option<ChatContent>) -> bool {
+    let Some(ChatContent::Parts(parts)) = content else {
+        return false;
+    };
+    for p in parts {
+        if let ContentPartItem::Obj(o) = p {
+            if matches!(o.kind.as_str(), "image_url" | "image" | "input_image" | "video" | "video_url" | "audio" | "audio_url")
+                || o.image_url.is_some()
+                || o.image.is_some()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Canonical order/whitespace-independent fingerprint of an assistant's `tool_calls` list.
+fn canonicalize_tool_calls_fingerprint(tool_calls: &[serde_json::Value]) -> String {
+    let mut parts = Vec::with_capacity(tool_calls.len());
+    for tc in tool_calls {
+        let func = tc.get("function").unwrap_or(tc);
+        let name = func.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let canonical_args = match func.get("arguments") {
+            Some(serde_json::Value::String(s)) => {
+                let t = s.trim();
+                serde_json::from_str::<serde_json::Value>(t)
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|_| t.to_string())
+            }
+            Some(v) => v.to_string(),
+            None => "{}".to_string(),
+        };
+        parts.push(format!("{}:{}", name, canonical_args));
+    }
+    parts.join("|")
+}
+
+/// Reorder consecutive text-only `role == "tool"` runs to match the preceding assistant's
+/// `tool_calls[].id` order (matches official Qwen4 `encoding_qwen4.py` / `chat_template.jinja`).
+pub(crate) fn reorder_tool_message_indices(messages: &[ChatMessage]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(messages.len());
+    let mut id_to_pos: HashMap<String, usize> = HashMap::new();
+    let mut i = 0usize;
+    let n = messages.len();
+    while i < n {
+        let m = &messages[i];
+        if m.role == "assistant" {
+            id_to_pos.clear();
+            if let Some(tcs) = &m.tool_calls {
+                for (pos, tc) in tcs.iter().enumerate() {
+                    if let Some(cid) = tc.get("id").and_then(|v| v.as_str()) {
+                        id_to_pos.entry(cid.to_string()).or_insert(pos);
+                    }
+                }
+            }
+            out.push(i);
+            i += 1;
+            continue;
+        }
+        if m.role != "tool" {
+            out.push(i);
+            i += 1;
+            continue;
+        }
+        let mut run: Vec<(Option<usize>, usize, usize)> = Vec::new();
+        let mut unresolved = false;
+        let mut off = 0usize;
+        while i < n && messages[i].role == "tool" {
+            let tm = &messages[i];
+            if message_has_media(&tm.content) {
+                unresolved = true;
+            }
+            let cid = tm.tool_call_id.as_deref().or(tm.id.as_deref());
+            let matched = cid.and_then(|c| id_to_pos.get(c).copied());
+            if matched.is_none() {
+                unresolved = true;
+            }
+            run.push((matched, off, i));
+            off += 1;
+            i += 1;
+        }
+        if unresolved {
+            for (_, _, idx) in run {
+                out.push(idx);
+            }
+        } else {
+            run.sort_by_key(|&(pos, orig_off, _)| (pos.unwrap_or(usize::MAX), orig_off));
+            for (_, _, idx) in run {
+                out.push(idx);
+            }
+        }
+    }
+    out
+}
+
+/// Bounded in-memory cache of generated `<think>` traces, keyed by `(prev_message, assistant_content, tool_calls)`.
+/// When OpenAI-compatible clients strip `reasoning_content` from historical assistant turns, this cache
+/// restores the exact prior `<think>` block so both KV prefix cache hits (~99.8%) and reasoning continuity survive.
+pub(crate) struct ReasoningCache {
+    cap: usize,
+    order: VecDeque<u64>,
+    map: HashMap<u64, String>,
+}
+
+impl ReasoningCache {
+    pub(crate) fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(16),
+            order: VecDeque::with_capacity(cap.min(2048)),
+            map: HashMap::with_capacity(cap.min(2048)),
+        }
+    }
+
+    pub(crate) fn key_for_turn(
+        prev_msg: Option<&ChatMessage>,
+        trimmed_content: &str,
+        tool_calls: Option<&[serde_json::Value]>,
+    ) -> u64 {
+        let mut h = 0xCBF2_9CE4_8422_2325u64;
+        if let Some(pm) = prev_msg {
+            let role = if pm.role == "developer" { "system" } else { pm.role.as_str() };
+            h = fnv1a_update(h, role.as_bytes());
+            h = fnv1a_sep(h);
+            let pt = message_content_plain_text(&pm.content);
+            h = fnv1a_update(h, pt.trim().as_bytes());
+            if let Some(tcs) = &pm.tool_calls {
+                if !tcs.is_empty() {
+                    h = fnv1a_sep(h);
+                    h = fnv1a_update(h, canonicalize_tool_calls_fingerprint(tcs).as_bytes());
+                }
+            }
+        }
+        h = fnv1a_sep(h);
+        h = fnv1a_update(h, trimmed_content.as_bytes());
+        h = fnv1a_sep(h);
+        if let Some(tcs) = tool_calls {
+            if !tcs.is_empty() {
+                h = fnv1a_update(h, canonicalize_tool_calls_fingerprint(tcs).as_bytes());
+            }
+        }
+        h
+    }
+
+    pub(crate) fn insert(&mut self, key: u64, reasoning: &str) {
+        let trimmed = reasoning.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !self.map.contains_key(&key) {
+            if self.order.len() >= self.cap {
+                if let Some(old) = self.order.pop_front() {
+                    self.map.remove(&old);
+                }
+            }
+            self.order.push_back(key);
+        }
+        self.map.insert(key, trimmed.to_string());
+    }
+
+    pub(crate) fn get(&self, key: u64) -> Option<&str> {
+        self.map.get(&key).map(|s| s.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolLoopLevel {
+    None,
+    Soft,
+    Hard,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ToolLoopInfo {
+    pub(crate) level: ToolLoopLevel,
+    pub(crate) tool_name: String,
+    pub(crate) consecutive_same: usize,
+    pub(crate) window_len: usize,
+    pub(crate) window_unique: usize,
+}
+
+impl Default for ToolLoopInfo {
+    fn default() -> Self {
+        Self {
+            level: ToolLoopLevel::None,
+            tool_name: String::new(),
+            consecutive_same: 0,
+            window_len: 0,
+            window_unique: 0,
+        }
+    }
+}
+
+/// Detect cross-turn repeated tool-call loops since the most recent `user` message:
+/// - consecutive identical `(name, args)` calls (`>= 3` Soft, `>= 5` Hard)
+/// - low-diversity repeating cycles such as `A,A,A,B,B,B` or `A,B,A,B,A,B` (`<= 2` unique in last 6 Soft / last 10 Hard)
+/// - period-2 / period-3 repeating call cycles (`>= 3` cycles Soft, `>= 4` cycles Hard).
+pub(crate) fn detect_tool_call_loop(messages: &[ChatMessage], order: &[usize]) -> ToolLoopInfo {
+    let mut rev_turns: Vec<(String, String)> = Vec::new();
+    for &idx in order.iter().rev() {
+        let m = &messages[idx];
+        if m.role == "user" {
+            break;
+        }
+        if m.role == "assistant" {
+            if let Some(tcs) = &m.tool_calls {
+                if !tcs.is_empty() {
+                    let fp = canonicalize_tool_calls_fingerprint(tcs);
+                    let primary = tcs[0]
+                        .get("function")
+                        .unwrap_or(&tcs[0])
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    rev_turns.push((fp, primary));
+                }
+            }
+        }
+    }
+    if rev_turns.len() < 3 {
+        return ToolLoopInfo::default();
+    }
+    rev_turns.reverse();
+    let n = rev_turns.len();
+    let (last_fp, last_tool) = (&rev_turns[n - 1].0, rev_turns[n - 1].1.clone());
+
+    let mut tail_same = 0usize;
+    for (fp, _) in rev_turns.iter().rev() {
+        if fp == last_fp {
+            tail_same += 1;
+        } else {
+            break;
+        }
+    }
+
+    let unique_in_tail = |w: usize| -> usize {
+        let slice = &rev_turns[n - w..];
+        let set: HashSet<&str> = slice.iter().map(|(fp, _)| fp.as_str()).collect();
+        set.len()
+    };
+
+    let mut max_cycle_repeats = 0usize;
+    for p in 2..=3 {
+        if n >= p * 3 {
+            let pat = &rev_turns[n - p..];
+            let mut reps = 1usize;
+            while (reps + 1) * p <= n {
+                let start = n - (reps + 1) * p;
+                let matches = (0..p).all(|j| rev_turns[start + j].0 == pat[j].0);
+                if matches {
+                    reps += 1;
+                } else {
+                    break;
+                }
+            }
+            if reps > max_cycle_repeats {
+                max_cycle_repeats = reps;
+            }
+        }
+    }
+
+    let (win_len, win_uniq) = if n >= 10 {
+        (10, unique_in_tail(10))
+    } else if n >= 6 {
+        (6, unique_in_tail(6))
+    } else {
+        (n, unique_in_tail(n))
+    };
+
+    let uniq6 = if n >= 6 { unique_in_tail(6) } else { usize::MAX };
+    let uniq10 = if n >= 10 { unique_in_tail(10) } else { usize::MAX };
+
+    let level = if tail_same >= 5 || uniq10 <= 2 || max_cycle_repeats >= 4 {
+        ToolLoopLevel::Hard
+    } else if tail_same >= 3 || uniq6 <= 2 || max_cycle_repeats >= 3 {
+        ToolLoopLevel::Soft
+    } else {
+        ToolLoopLevel::None
+    };
+
+    ToolLoopInfo {
+        level,
+        tool_name: last_tool,
+        consecutive_same: tail_same,
+        window_len: win_len,
+        window_unique: win_uniq,
+    }
+}
+
+fn dynamic_request_seed(req_seq: u64, session_nonce: u32) -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut z = nanos
+        ^ req_seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (session_nonce as u64).rotate_left(17);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
 }
 
 fn messages_have_cyrillic(messages: &[ChatMessage]) -> bool {
@@ -1376,6 +2127,8 @@ struct BuiltPrompt {
     vision_encode_ms: f64,
     vision_tokens: usize,
     image_count: usize,
+    restored_reasoning_count: usize,
+    trailing_empty_thinks: usize,
 }
 
 fn image_cache_key(hash: u64, ny: usize, nx: usize, idx: usize) -> i32 {
@@ -1389,25 +2142,92 @@ fn image_cache_key(hash: u64, ny: usize, nx: usize, idx: usize) -> i32 {
     -1 - ((mixed & 0x3FFF_FFFF) as i32)
 }
 
-fn flush_text_segment(
-    tokenizer: &Qwen4Tokenizer,
-    pending_text: &mut String,
-    prompt_tokens: &mut Vec<i32>,
-    cache_key_tokens: &mut Vec<i32>,
-    mrope_positions: &mut Vec<[i32; 3]>,
-    cur_rope_pos: &mut i32,
-) {
-    if pending_text.is_empty() {
-        return;
+/// Anti-injection segmented prompt builder matching official Qwen4 `encoding_qwen4.py`:
+/// protocol scaffolding is tokenized with `parse_special=true`, while all message/tool data
+/// is tokenized with `parse_special=false` so code containing `<|im_end|>`, `</think>`, or
+/// `<tool_call>` can never corrupt conversation structure.
+struct PromptSegmentBuilder<'a> {
+    tokenizer: &'a Qwen4Tokenizer,
+    prompt_tokens: Vec<i32>,
+    cache_key_tokens: Vec<i32>,
+    mrope_positions: Vec<[i32; 3]>,
+    cur_rope_pos: i32,
+    pending: String,
+    pending_is_special: bool,
+}
+
+impl<'a> PromptSegmentBuilder<'a> {
+    fn new(tokenizer: &'a Qwen4Tokenizer) -> Self {
+        Self {
+            tokenizer,
+            prompt_tokens: Vec::new(),
+            cache_key_tokens: Vec::new(),
+            mrope_positions: Vec::new(),
+            cur_rope_pos: 0,
+            pending: String::new(),
+            pending_is_special: true,
+        }
     }
-    let toks = tokenizer.encode(pending_text, true);
-    pending_text.clear();
-    for tid in toks {
-        prompt_tokens.push(tid);
-        cache_key_tokens.push(tid);
-        let p = *cur_rope_pos;
-        mrope_positions.push([p, p, p]);
-        *cur_rope_pos += 1;
+
+    fn flush(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let toks = self.tokenizer.encode(&self.pending, self.pending_is_special);
+        self.pending.clear();
+        for tid in toks {
+            self.prompt_tokens.push(tid);
+            self.cache_key_tokens.push(tid);
+            let p = self.cur_rope_pos;
+            self.mrope_positions.push([p, p, p]);
+            self.cur_rope_pos += 1;
+        }
+    }
+
+    fn push_special(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        if !self.pending.is_empty() && !self.pending_is_special {
+            self.flush();
+        }
+        self.pending_is_special = true;
+        self.pending.push_str(s);
+    }
+
+    fn push_data(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        if !self.pending.is_empty() && self.pending_is_special {
+            self.flush();
+        }
+        self.pending_is_special = false;
+        self.pending.push_str(s);
+    }
+
+    fn push_tools_block(&mut self, tools: &[serde_json::Value]) {
+        self.push_special(
+            "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+        );
+        for tool in tools {
+            let json_str = if tool.get("type").and_then(|v| v.as_str()) == Some("function")
+                && tool.get("function").is_some()
+            {
+                serde_json::to_string(tool).ok()
+            } else if let Some(func) = tool.get("function") {
+                serde_json::to_string(&serde_json::json!({ "type": "function", "function": func })).ok()
+            } else {
+                serde_json::to_string(&serde_json::json!({ "type": "function", "function": tool })).ok()
+            };
+            if let Some(s) = json_str {
+                self.push_data(&s);
+                self.push_special("\n");
+            }
+        }
+        self.push_special("</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n");
+        self.push_data("<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n");
+        self.push_special("</tool_call>");
     }
 }
 
@@ -1415,85 +2235,131 @@ fn build_multimodal_prompt(
     engine: &mut Qwen4Engine,
     tokenizer: &Qwen4Tokenizer,
     messages: &[ChatMessage],
+    msg_order: &[usize],
     effort: ReasoningEffort,
     tools: Option<&[serde_json::Value]>,
     preserve_thinking: bool,
+    reasoning_cache: &ReasoningCache,
 ) -> Result<BuiltPrompt> {
-    let mut prompt_tokens: Vec<i32> = Vec::new();
-    let mut cache_key_tokens: Vec<i32> = Vec::new();
-    let mut mrope_positions: Vec<[i32; 3]> = Vec::new();
+    let mut pb = PromptSegmentBuilder::new(tokenizer);
     let mut encoded_images: Vec<(usize, EncodedImage)> = Vec::new();
-    let mut pending_text = String::new();
-    let mut cur_rope_pos: i32 = 0;
     let mut vision_encode_ms = 0.0f64;
     let mut vision_tokens = 0usize;
     let mut image_count = 0usize;
+    let mut restored_reasoning_count = 0usize;
+    let mut trailing_empty_thinks = 0usize;
 
     // Exact Qwen4 native first system turn: `Reasoning effort is set to <off|low|high|xhigh>.` + optional tools
-    pending_text.push_str("<|im_start|>system\nReasoning effort is set to ");
-    pending_text.push_str(effort.native_effort_str());
-    pending_text.push('.');
+    pb.push_special("<|im_start|>system\n");
+    pb.push_data("Reasoning effort is set to ");
+    pb.push_data(effort.native_effort_str());
+    pb.push_data(".");
     if let Some(tlist) = tools {
         if !tlist.is_empty() {
-            pending_text.push_str("\n\n");
-            pending_text.push_str(&render_qwen4_tools(tlist));
+            pb.push_special("\n\n");
+            pb.push_tools_block(tlist);
         }
     }
-    pending_text.push_str("<|im_end|>\n");
+    pb.push_special("<|im_end|>\n");
 
-    let last_user_idx = if !preserve_thinking {
-        messages
+    let last_user_pos = if !preserve_thinking {
+        msg_order
             .iter()
             .enumerate()
             .rev()
-            .find(|(_, m)| m.role == "user")
-            .map(|(i, _)| i)
+            .find(|&(_, &idx)| messages[idx].role == "user")
+            .map(|(pos, _)| pos)
     } else {
         None
     };
 
-    for (msg_idx, m) in messages.iter().enumerate() {
+    for (ord_pos, &msg_idx) in msg_order.iter().enumerate() {
+        let m = &messages[msg_idx];
+        let prev_msg = if ord_pos > 0 {
+            Some(&messages[msg_order[ord_pos - 1]])
+        } else {
+            None
+        };
         let role = if m.role == "developer" {
             "system"
         } else {
             m.role.as_str()
         };
-        pending_text.push_str("<|im_start|>");
-        pending_text.push_str(role);
-        pending_text.push('\n');
+        pb.push_special("<|im_start|>");
+        pb.push_special(role);
+        pb.push_special("\n");
 
         if role == "assistant" {
-            let keep_r = match last_user_idx {
-                Some(lu) => msg_idx >= lu,
+            let keep_r = match last_user_pos {
+                Some(lu) => ord_pos >= lu,
                 None => true,
             };
-            let reasoning = if keep_r {
+            let explicit_r = if keep_r {
                 m.reasoning_content
                     .as_deref()
                     .or(m.reasoning.as_deref())
                     .map(str::trim)
-                    .unwrap_or("")
+                    .filter(|s| !s.is_empty())
             } else {
-                ""
+                None
             };
-            pending_text.push_str("<think>");
-            pending_text.push_str(reasoning);
-            pending_text.push_str("</think>");
+            let cached_r = if explicit_r.is_none() && keep_r {
+                let content_plain = message_content_plain_text(&m.content);
+                let key = ReasoningCache::key_for_turn(
+                    prev_msg,
+                    content_plain.trim(),
+                    m.tool_calls.as_deref(),
+                );
+                reasoning_cache.get(key)
+            } else {
+                None
+            };
+            if cached_r.is_some() {
+                restored_reasoning_count += 1;
+            }
+            let reasoning = explicit_r.or(cached_r).unwrap_or("");
+            if reasoning.is_empty() {
+                trailing_empty_thinks += 1;
+            } else {
+                trailing_empty_thinks = 0;
+            }
+            pb.push_special("<think>");
+            if !reasoning.is_empty() {
+                pb.push_data(reasoning);
+            }
+            pb.push_special("</think>");
+        } else if role == "user" {
+            // A fresh user turn resets trailing empty-think streak only if followed by thinking later;
+            // keep streak across tool results within the same turn, don't mask old collapsed turns.
         }
 
         match &m.content {
             None => {}
             Some(ChatContent::Text(s)) => {
                 if role == "assistant" {
-                    pending_text.push_str(s.trim());
+                    pb.push_data(s.trim());
                 } else {
-                    pending_text.push_str(s);
+                    pb.push_data(s);
                 }
             }
             Some(ChatContent::Parts(parts)) => {
-                for item in parts {
+                for (p_idx, item) in parts.iter().enumerate() {
                     match item {
-                        ContentPartItem::Str(s) => pending_text.push_str(s),
+                        ContentPartItem::Str(s) => {
+                            let piece = if role == "assistant" {
+                                let mut t = s.as_str();
+                                if p_idx == 0 {
+                                    t = t.trim_start();
+                                }
+                                if p_idx + 1 == parts.len() {
+                                    t = t.trim_end();
+                                }
+                                t
+                            } else {
+                                s.as_str()
+                            };
+                            pb.push_data(piece);
+                        }
                         ContentPartItem::Obj(obj) => {
                             let img_url = obj
                                 .image_url
@@ -1509,14 +2375,7 @@ fn build_multimodal_prompt(
                                 let url = img_url.ok_or_else(|| {
                                     anyhow!("image part is missing image_url/image field")
                                 })?;
-                                flush_text_segment(
-                                    tokenizer,
-                                    &mut pending_text,
-                                    &mut prompt_tokens,
-                                    &mut cache_key_tokens,
-                                    &mut mrope_positions,
-                                    &mut cur_rope_pos,
-                                );
+                                pb.flush();
                                 let bytes = decode_image_url(url)?;
                                 let vision = engine.vision.as_mut().ok_or_else(|| {
                                     anyhow!("Vision encoder (mmproj) is not loaded on this server")
@@ -1531,36 +2390,48 @@ fn build_multimodal_prompt(
                                 vision_tokens += n_vis;
                                 image_count += 1;
 
-                                prompt_tokens.push(VISION_START_TOKEN);
-                                cache_key_tokens.push(VISION_START_TOKEN);
-                                mrope_positions.push([cur_rope_pos, cur_rope_pos, cur_rope_pos]);
-                                cur_rope_pos += 1;
+                                pb.prompt_tokens.push(VISION_START_TOKEN);
+                                pb.cache_key_tokens.push(VISION_START_TOKEN);
+                                pb.mrope_positions.push([pb.cur_rope_pos, pb.cur_rope_pos, pb.cur_rope_pos]);
+                                pb.cur_rope_pos += 1;
 
-                                let span_start = prompt_tokens.len();
-                                let p0 = cur_rope_pos;
+                                let span_start = pb.prompt_tokens.len();
+                                let p0 = pb.cur_rope_pos;
                                 for r in 0..enc.ny {
                                     for c in 0..enc.nx {
                                         let idx = r * enc.nx + c;
-                                        prompt_tokens.push(IMAGE_PAD_TOKEN);
-                                        cache_key_tokens.push(image_cache_key(
+                                        pb.prompt_tokens.push(IMAGE_PAD_TOKEN);
+                                        pb.cache_key_tokens.push(image_cache_key(
                                             enc.image_hash,
                                             enc.ny,
                                             enc.nx,
                                             idx,
                                         ));
-                                        mrope_positions.push([p0, p0 + r as i32, p0 + c as i32]);
+                                        pb.mrope_positions.push([p0, p0 + r as i32, p0 + c as i32]);
                                     }
                                 }
-                                cur_rope_pos = p0 + (enc.ny.max(enc.nx) as i32);
+                                pb.cur_rope_pos = p0 + (enc.ny.max(enc.nx) as i32);
 
-                                prompt_tokens.push(VISION_END_TOKEN);
-                                cache_key_tokens.push(VISION_END_TOKEN);
-                                mrope_positions.push([cur_rope_pos, cur_rope_pos, cur_rope_pos]);
-                                cur_rope_pos += 1;
+                                pb.prompt_tokens.push(VISION_END_TOKEN);
+                                pb.cache_key_tokens.push(VISION_END_TOKEN);
+                                pb.mrope_positions.push([pb.cur_rope_pos, pb.cur_rope_pos, pb.cur_rope_pos]);
+                                pb.cur_rope_pos += 1;
 
                                 encoded_images.push((span_start, enc));
                             } else if let Some(t) = &obj.text {
-                                pending_text.push_str(t);
+                                let piece = if role == "assistant" {
+                                    let mut s = t.as_str();
+                                    if p_idx == 0 {
+                                        s = s.trim_start();
+                                    }
+                                    if p_idx + 1 == parts.len() {
+                                        s = s.trim_end();
+                                    }
+                                    s
+                                } else {
+                                    t.as_str()
+                                };
+                                pb.push_data(piece);
                             }
                         }
                     }
@@ -1569,40 +2440,39 @@ fn build_multimodal_prompt(
         }
         if role == "assistant" {
             if let Some(tcs) = &m.tool_calls {
-                if !tcs.is_empty() {
-                    pending_text.push_str(&render_qwen4_tool_calls(tcs));
+                for tc in tcs {
+                    pb.push_special("<tool_call>\n");
+                    let body = render_qwen4_tool_call_body(tc);
+                    pb.push_data(&body);
+                    pb.push_special("</tool_call>");
                 }
             }
         }
         if role == "tool" {
-            pending_text.push('\n');
+            pb.push_special("\n<|im_end|>\n");
+        } else {
+            pb.push_special("<|im_end|>\n");
         }
-        pending_text.push_str("<|im_end|>\n");
     }
 
-    pending_text.push_str("<|im_start|>assistant\n<think>");
+    pb.push_special("<|im_start|>assistant\n<think>");
     if !effort.is_thinking() {
-        pending_text.push_str("</think>");
+        pb.push_special("</think>");
     }
-    flush_text_segment(
-        tokenizer,
-        &mut pending_text,
-        &mut prompt_tokens,
-        &mut cache_key_tokens,
-        &mut mrope_positions,
-        &mut cur_rope_pos,
-    );
+    pb.flush();
 
-    let final_rope_delta = cur_rope_pos - (prompt_tokens.len() as i32);
+    let final_rope_delta = pb.cur_rope_pos - (pb.prompt_tokens.len() as i32);
     Ok(BuiltPrompt {
-        prompt_tokens,
-        cache_key_tokens,
-        mrope_positions,
+        prompt_tokens: pb.prompt_tokens,
+        cache_key_tokens: pb.cache_key_tokens,
+        mrope_positions: pb.mrope_positions,
         final_rope_delta,
         encoded_images,
         vision_encode_ms,
         vision_tokens,
         image_count,
+        restored_reasoning_count,
+        trailing_empty_thinks,
     })
 }
 
@@ -1611,17 +2481,24 @@ fn process_job(
     tokenizer: &Qwen4Tokenizer,
     model_label: &str,
     shared: &SharedState,
+    reasoning_cache: &mut ReasoningCache,
     job: InferenceJob,
 ) {
     shared.busy.store(true, Ordering::SeqCst);
     let _busy_guard = BusyGuard(&shared.busy);
 
+    let ctk = job.req.chat_template_kwargs.as_ref();
     let effort_str = job
         .req
         .reasoning_effort
         .as_deref()
-        .or_else(|| job.req.reasoning.as_ref().and_then(|r| r.effort.as_deref()));
-    let thinking_flag = job.req.thinking.or(job.req.enable_thinking);
+        .or_else(|| job.req.reasoning.as_ref().and_then(|r| r.effort.as_deref()))
+        .or_else(|| ctk.and_then(|c| c.reasoning_effort.as_deref()));
+    let thinking_flag = job
+        .req
+        .thinking
+        .or(job.req.enable_thinking)
+        .or_else(|| ctk.and_then(|c| c.enable_thinking.or(c.thinking)));
     let model_hint_effort = if effort_str.is_none() && thinking_flag.is_none() {
         job.req.model.as_deref().and_then(|m| {
             let low = m.to_ascii_lowercase();
@@ -1662,19 +2539,33 @@ fn process_job(
         .max_completion_tokens
         .or(job.req.max_tokens)
         .unwrap_or_else(|| effort.default_max_tokens());
-    // Follow Qwen4's native template by default: keep interleaved thinking within the active turn
-    // (preserving 99%+ prefix cache hits across tool calls), while stripping prior completed turns' <think>.
-    let preserve_thinking = job.req.preserve_thinking.unwrap_or(false);
+    // Follow official Qwen4 default (`encoding_qwen4.py` / `chat_template.jinja`: `preserve_thinking=True`):
+    // keeps prior `<think>` blocks intact across turns, preventing both prefix-cache invalidation on new user
+    // messages and empty-`<think></think>` imitation collapse in long coding-agent sessions.
+    let preserve_thinking = job
+        .req
+        .preserve_thinking
+        .or_else(|| ctk.and_then(|c| c.preserve_thinking))
+        .unwrap_or(true);
     let is_cyrillic = messages_have_cyrillic(&job.req.messages);
     let has_tools = job.req.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
+    let n_tools = job.req.tools.as_ref().map(|t| t.len()).unwrap_or(0);
+    let msg_order = reorder_tool_message_indices(&job.req.messages);
+    let loop_info = if has_tools {
+        detect_tool_call_loop(&job.req.messages, &msg_order)
+    } else {
+        ToolLoopInfo::default()
+    };
 
     let built = match build_multimodal_prompt(
         engine,
         tokenizer,
         &job.req.messages,
+        &msg_order,
         effort,
         job.req.tools.as_deref(),
         preserve_thinking,
+        reasoning_cache,
     ) {
         Ok(b) => b,
         Err(e) => {
@@ -1714,7 +2605,7 @@ fn process_job(
         return;
     }
     let max_tokens = requested_max_tokens.min(max_seq.saturating_sub(built.prompt_tokens.len() + 4));
-    let thinking_ctrl = ThinkingControl::from_effort(
+    let mut thinking_ctrl = ThinkingControl::from_effort(
         tokenizer,
         effort,
         max_tokens,
@@ -1724,6 +2615,35 @@ fn process_job(
         job.req.min_thinking_tokens,
         job.req.max_thinking_tokens,
     );
+    match loop_info.level {
+        ToolLoopLevel::Soft => {
+            eprintln!(
+                "[loop-guard] {} | SOFT loop on tool='{}' (same={}, uniq={}/{}) -> forcing reflection & sampling boost",
+                job.id, loop_info.tool_name, loop_info.consecutive_same, loop_info.window_unique, loop_info.window_len
+            );
+            thinking_ctrl.apply_loop_breaker(tokenizer, &loop_info.tool_name, false);
+        }
+        ToolLoopLevel::Hard => {
+            eprintln!(
+                "[loop-guard] {} | HARD loop on tool='{}' (same={}, uniq={}/{}) -> forcing reflection & strong sampling boost",
+                job.id, loop_info.tool_name, loop_info.consecutive_same, loop_info.window_unique, loop_info.window_len
+            );
+            thinking_ctrl.apply_loop_breaker(tokenizer, &loop_info.tool_name, true);
+        }
+        ToolLoopLevel::None => {
+            if built.trailing_empty_thinks >= 3
+                && matches!(
+                    effort,
+                    ReasoningEffort::High
+                        | ReasoningEffort::XHigh
+                        | ReasoningEffort::Max
+                        | ReasoningEffort::Ultra
+                )
+            {
+                thinking_ctrl.apply_anti_empty_think_guard(tokenizer);
+            }
+        }
+    }
 
     let has_images = !built.encoded_images.is_empty();
     let mm_prompt = MultimodalPrompt {
@@ -1763,11 +2683,48 @@ fn process_job(
     if let Some(k) = job.req.top_k {
         sp.top_k = k;
     }
+    if let Some(mp) = job.req.min_p {
+        sp.min_p = mp;
+    }
     if let Some(pp) = job.req.presence_penalty {
         sp.presence_penalty = pp;
     }
+    sp.seed = job
+        .req
+        .seed
+        .unwrap_or_else(|| dynamic_request_seed(job.seq, shared.session_nonce));
+
+    // Break deterministic copy lock whenever a cross-turn tool-call loop is detected
+    match loop_info.level {
+        ToolLoopLevel::Soft => {
+            sp.temperature = sp.temperature.max(0.8);
+            sp.presence_penalty = sp.presence_penalty.max(0.6);
+            if sp.top_k <= 1 {
+                sp.top_k = 20;
+            }
+            sp.top_p = sp.top_p.max(0.95);
+        }
+        ToolLoopLevel::Hard => {
+            sp.temperature = sp.temperature.max(0.9);
+            sp.presence_penalty = sp.presence_penalty.max(0.9);
+            if sp.top_k <= 1 {
+                sp.top_k = 20;
+            }
+            sp.top_p = sp.top_p.max(0.95);
+        }
+        ToolLoopLevel::None => {}
+    }
+
+    let eff_temp = sp.temperature;
     let mut sampler = Sampler::new(sp);
     let resp_model = job.req.model.unwrap_or_else(|| model_label.to_string());
+    let tool_id_prefix = format!("call_q4_{:06x}_{}", shared.session_nonce & 0xFF_FFFF, job.seq);
+    let last_input_msg = msg_order.last().map(|&idx| &job.req.messages[idx]);
+    let loop_tag = match loop_info.level {
+        ToolLoopLevel::None => "",
+        ToolLoopLevel::Soft => " loop=soft",
+        ToolLoopLevel::Hard => " loop=hard",
+    };
 
     match job.reply {
         JobReply::Json(tx) => {
@@ -1790,12 +2747,37 @@ fn process_job(
                         (None, full_text)
                     };
                     let (content, tool_calls) = if has_tools {
-                        extract_qwen4_tool_calls(&raw_content)
+                        extract_qwen4_tool_calls_with_tools(
+                            &raw_content,
+                            job.req.tools.as_deref(),
+                            &tool_id_prefix,
+                            0,
+                        )
                     } else {
                         (raw_content, None)
                     };
-                    let finish_reason = if tool_calls.is_some() { "tool_calls" } else { "stop" };
+                    if let Some(r) = reasoning.as_deref() {
+                        let key = ReasoningCache::key_for_turn(
+                            last_input_msg,
+                            content.trim(),
+                            tool_calls.as_deref(),
+                        );
+                        reasoning_cache.insert(key, r);
+                    }
+                    let call_names: Vec<&str> = tool_calls
+                        .as_deref()
+                        .unwrap_or(&[])
+                        .iter()
+                        .filter_map(|tc| tc.get("function").and_then(|f| f.get("name")).and_then(|v| v.as_str()))
+                        .collect();
                     let n_gen = stats.generated_tokens.len();
+                    let finish_reason = if tool_calls.is_some() {
+                        "tool_calls"
+                    } else if n_gen >= max_tokens {
+                        "length"
+                    } else {
+                        "stop"
+                    };
                     let prefill_tps = if stats.prefill_s > 0.0 {
                         stats.evaluated_prompt_tokens as f64 / stats.prefill_s
                     } else {
@@ -1826,8 +2808,9 @@ fn process_job(
                     }
                     update_cache_status(shared, engine.cache_summary(), stats.cached_tokens, stats.prompt_tokens);
                     eprintln!(
-                        "[req] {} | effort={} (think={} ext={}) | prompt={} (cached={} {:.1}%, eval={}, imgs={} vis={}tok/{:.1}ms) in {:.1}ms | gen={} decode={:.1} tok/s (MTP {:.1}%)",
+                        "[req] {} | effort={} (think={} ext={} rcache={}) | temp={:.2} tools={} calls=[{}]{} | prompt={} (cached={} {:.1}%, eval={}, imgs={} vis={}tok/{:.1}ms) in {:.1}ms | gen={} decode={:.1} tok/s (MTP {:.1}%)",
                         job.id, effort.as_str(), stats.thinking_tokens, stats.think_extensions,
+                        built.restored_reasoning_count, eff_temp, n_tools, call_names.join(","), loop_tag,
                         stats.prompt_tokens, stats.cached_tokens, cache_hit_pct,
                         stats.evaluated_prompt_tokens, built.image_count, built.vision_tokens, built.vision_encode_ms,
                         stats.prefill_s * 1000.0,
@@ -1885,38 +2868,67 @@ fn process_job(
             let aborted = Arc::new(AtomicBool::new(false));
             let aborted_stop = Arc::clone(&aborted);
             let mut pending = Vec::<u8>::new();
-            let mut splitter = SseStreamSplitter::new(thinking, has_tools);
+            let mut splitter = SseStreamSplitter::new_with_tools(
+                thinking,
+                has_tools,
+                job.req.tools.clone(),
+                tool_id_prefix,
+            );
             let job_id = job.id.clone();
             let model_name = resp_model.clone();
+            let mut sent_role = false;
+            let mut acc_reasoning = String::new();
+            let mut acc_content = String::new();
+            let mut acc_tool_calls: Vec<serde_json::Value> = Vec::new();
+            let mut acc_call_names: Vec<String> = Vec::new();
 
-            let emit_deltas = |deltas: Vec<SseDelta>,
-                               tx: &mpsc::Sender<Vec<u8>>,
-                               aborted: &AtomicBool,
-                               job_id: &str,
-                               model_name: &str| {
+            let mut emit_deltas = |deltas: Vec<SseDelta>| {
                 for d in deltas {
-                    let delta_json = match d {
-                        SseDelta::Reasoning(r) => serde_json::json!({ "reasoning_content": r }),
-                        SseDelta::Content(c) => serde_json::json!({ "content": c }),
-                        SseDelta::ToolCall { index, id, name, arguments } => serde_json::json!({
-                            "tool_calls": [{
-                                "index": index,
+                    let mut delta_obj = serde_json::Map::new();
+                    if !sent_role {
+                        delta_obj.insert("role".to_string(), serde_json::Value::String("assistant".to_string()));
+                        sent_role = true;
+                    }
+                    match d {
+                        SseDelta::Reasoning(r) => {
+                            acc_reasoning.push_str(&r);
+                            delta_obj.insert("reasoning_content".to_string(), serde_json::Value::String(r));
+                        }
+                        SseDelta::Content(c) => {
+                            acc_content.push_str(&c);
+                            delta_obj.insert("content".to_string(), serde_json::Value::String(c));
+                        }
+                        SseDelta::ToolCall { index, id, name, arguments } => {
+                            acc_call_names.push(name.clone());
+                            acc_tool_calls.push(serde_json::json!({
                                 "id": id,
                                 "type": "function",
                                 "function": {
                                     "name": name,
                                     "arguments": arguments
                                 }
-                            }]
-                        }),
-                    };
+                            }));
+                            delta_obj.insert(
+                                "tool_calls".to_string(),
+                                serde_json::json!([{
+                                    "index": index,
+                                    "id": id,
+                                    "type": "function",
+                                    "function": {
+                                        "name": name,
+                                        "arguments": arguments
+                                    }
+                                }]),
+                            );
+                        }
+                    }
                     let chunk = serde_json::json!({
                         "id": job_id,
                         "object": "chat.completion.chunk",
                         "model": model_name,
                         "choices": [{
                             "index": 0,
-                            "delta": delta_json,
+                            "delta": serde_json::Value::Object(delta_obj),
                             "finish_reason": serde_json::Value::Null
                         }]
                     });
@@ -1943,7 +2955,7 @@ fn process_job(
                     pending.extend_from_slice(&tokenizer.decode_token_bytes(tok));
                     if let Some(delta_str) = drain_valid_utf8(&mut pending) {
                         let deltas = splitter.push(&delta_str);
-                        emit_deltas(deltas, &tx, &aborted, &job_id, &model_name);
+                        emit_deltas(deltas);
                     }
                 },
             );
@@ -1952,16 +2964,35 @@ fn process_job(
                 if !pending.is_empty() {
                     let tail = String::from_utf8_lossy(&pending).into_owned();
                     let deltas = splitter.push(&tail);
-                    emit_deltas(deltas, &tx, &aborted, &job_id, &model_name);
+                    emit_deltas(deltas);
                 }
                 let final_deltas = splitter.finish();
-                emit_deltas(final_deltas, &tx, &aborted, &job_id, &model_name);
+                emit_deltas(final_deltas);
             }
-            let stream_finish_reason = if splitter.emitted_tool_calls { "tool_calls" } else { "stop" };
 
             match res {
                 Ok(stats) => {
+                    if !aborted.load(Ordering::Relaxed) && !acc_reasoning.trim().is_empty() {
+                        let tc_slice = if acc_tool_calls.is_empty() {
+                            None
+                        } else {
+                            Some(acc_tool_calls.as_slice())
+                        };
+                        let key = ReasoningCache::key_for_turn(
+                            last_input_msg,
+                            acc_content.trim(),
+                            tc_slice,
+                        );
+                        reasoning_cache.insert(key, &acc_reasoning);
+                    }
                     let n_gen = stats.generated_tokens.len();
+                    let stream_finish_reason = if splitter.emitted_tool_calls {
+                        "tool_calls"
+                    } else if n_gen >= max_tokens {
+                        "length"
+                    } else {
+                        "stop"
+                    };
                     let prefill_tps = if stats.prefill_s > 0.0 {
                         stats.evaluated_prompt_tokens as f64 / stats.prefill_s
                     } else {
@@ -1992,8 +3023,9 @@ fn process_job(
                     }
                     update_cache_status(shared, engine.cache_summary(), stats.cached_tokens, stats.prompt_tokens);
                     eprintln!(
-                        "[req-sse] {} | effort={} (think={} ext={}) | prompt={} (cached={} {:.1}%, eval={}, imgs={} vis={}tok/{:.1}ms) in {:.1}ms | gen={} decode={:.1} tok/s (MTP {:.1}%)",
+                        "[req-sse] {} | effort={} (think={} ext={} rcache={}) | temp={:.2} tools={} calls=[{}]{} | prompt={} (cached={} {:.1}%, eval={}, imgs={} vis={}tok/{:.1}ms) in {:.1}ms | gen={} decode={:.1} tok/s (MTP {:.1}%)",
                         job.id, effort.as_str(), stats.thinking_tokens, stats.think_extensions,
+                        built.restored_reasoning_count, eff_temp, n_tools, acc_call_names.join(","), loop_tag,
                         stats.prompt_tokens, stats.cached_tokens, cache_hit_pct,
                         stats.evaluated_prompt_tokens, built.image_count, built.vision_tokens, built.vision_encode_ms,
                         stats.prefill_s * 1000.0,
@@ -2153,6 +3185,7 @@ fn handle_http_request(
         if want_stream {
             let (chunk_tx, chunk_rx) = mpsc::channel::<Vec<u8>>();
             let job = InferenceJob {
+                seq,
                 id,
                 req: parsed,
                 reply: JobReply::Stream(chunk_tx),
@@ -2182,6 +3215,7 @@ fn handle_http_request(
         } else {
             let (res_tx, res_rx) = mpsc::channel::<Result<ChatResponse, String>>();
             let job = InferenceJob {
+                seq,
                 id,
                 req: parsed,
                 reply: JobReply::Json(res_tx),
@@ -2243,8 +3277,17 @@ pub fn run_server(
         .unwrap_or_default();
 
     let init_gpus = query_nvidia_smi();
+    let session_nonce = {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let mixed = nanos ^ ((std::process::id() as u64) << 16);
+        ((mixed ^ (mixed >> 32)) as u32) & 0x00FF_FFFF
+    };
     let shared = Arc::new(SharedState {
         started_at: Instant::now(),
+        session_nonce,
         busy: AtomicBool::new(false),
         req_counter: AtomicU64::new(0),
         engine_info: EngineInfo {
@@ -2299,8 +3342,9 @@ pub fn run_server(
     });
 
     // Main thread retains exclusive ownership of CUDA contexts / Qwen4Engine
+    let mut reasoning_cache = ReasoningCache::new(1024);
     while let Ok(job) = job_rx.recv() {
-        process_job(&mut engine, &tokenizer, model_label, &shared, job);
+        process_job(&mut engine, &tokenizer, model_label, &shared, &mut reasoning_cache, job);
     }
 
     Ok(())
