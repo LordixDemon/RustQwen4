@@ -2335,24 +2335,38 @@ fn test_repetition_loop_detector_and_language_matching() {
     assert!(!has_repetition_loop(&normal, true));
     assert!(!has_repetition_loop(&normal, false));
 
-    // Short code decoration (8 repeated dashes) -> never triggers
+    // Short code decoration / Markdown divider (32 repeated dashes) -> never triggers in response
     let mut dashes: Vec<i32> = (100..160).collect();
-    dashes.extend(std::iter::repeat(45).take(8));
-    assert!(!has_repetition_loop(&dashes, true));
+    dashes.extend(std::iter::repeat(45).take(32));
+    assert!(!has_repetition_loop(&dashes, false));
 
-    // Degenerate 1-token spam (12+ repeats in <think>) -> triggers
+    // Markdown table separator (20x `|---` = period 2 repeated 20 times) -> never triggers in response!
+    let mut md_table: Vec<i32> = (100..160).collect();
+    for _ in 0..20 {
+        md_table.extend_from_slice(&[91, 92]);
+    }
+    assert!(!has_repetition_loop(&md_table, false));
+
+    // Degenerate 1-token spam (24+ repeats in <think>, 64+ in response) -> triggers
     let mut spam1: Vec<i32> = (100..150).collect();
-    spam1.extend(std::iter::repeat(777).take(12));
+    spam1.extend(std::iter::repeat(777).take(24));
     assert!(has_repetition_loop(&spam1, true));
-    assert!(!has_repetition_loop(&spam1, false)); // outside <think> requires >= 18
+    assert!(!has_repetition_loop(&spam1, false)); // outside <think> requires >= 64
+    spam1.extend(std::iter::repeat(777).take(40));
+    assert!(has_repetition_loop(&spam1, false));
 
-    // Degenerate sentence loop (period=18 repeated 4 times, like Frame 37!) -> triggers
+    // Degenerate sentence loop (period=18 repeated 5 times) -> triggers in <think>, needs 8 in response
     let mut sent_loop: Vec<i32> = (1..40).collect();
     let sentence: Vec<i32> = (500..518).collect();
-    for _ in 0..4 {
+    for _ in 0..5 {
         sent_loop.extend_from_slice(&sentence);
     }
     assert!(has_repetition_loop(&sent_loop, true));
+    assert!(!has_repetition_loop(&sent_loop, false));
+    for _ in 0..3 {
+        sent_loop.extend_from_slice(&sentence);
+    }
+    assert!(has_repetition_loop(&sent_loop, false));
 
     // Dynamic EN vs RU thinking-trace language matcher
     let mut cyr_bits = vec![0u64; 4];
@@ -2821,12 +2835,20 @@ fn test_tool_result_reordering_reasoning_cache_and_loop_detector() {
 
 #[test]
 fn test_checkpoint_pruning_and_sse_keepalive_disconnect() {
-    use crate::engine::select_kept_checkpoint_indices;
+    use crate::engine::{select_kept_checkpoint_indices, should_archive_branch};
     use crate::server::ChannelReader;
     use std::io::Read;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{mpsc, Arc};
     use std::time::Duration;
+
+    // 0. Branch archiving triggers on real agent/subagent switches, NOT tiny 1-turn tail diffs!
+    assert!(should_archive_branch(310_819, 12_026));  // 310K main -> 12K subagent
+    assert!(should_archive_branch(17_312, 12_026));   // 17K subagent -> 12K (>= 20% discarded)
+    assert!(should_archive_branch(8_681, 2_795));     // 8.7K -> 2.8K (>= 20% discarded)
+    assert!(!should_archive_branch(92_522, 90_615));  // 1-turn 1.9K tail diff (2%)
+    assert!(!should_archive_branch(75_452, 71_231));  // 1-turn 4.2K tail diff (5.6%)
+    assert!(!should_archive_branch(27_661, 25_781));  // 1-turn 1.8K tail diff (6.8%)
 
     // 1. Adaptive checkpoint pruning strictly enforces cap (48 active / 12 archived) while ALWAYS
     // keeping index 0, pinned system+tools fork boundaries (e.g. 12026), and the last 4 checkpoints!

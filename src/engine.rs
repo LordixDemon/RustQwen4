@@ -74,32 +74,33 @@ pub struct MultimodalPrompt<'a> {
 }
 
 /// Fast O(1)-window token-ID repetition loop detector.
-/// Catches degenerate single-token, short-phrase, and sentence/paragraph cycles without false positives on real code.
-pub fn has_repetition_loop(tokens: &[i32], in_thinking: bool) -> bool {
+/// Returns `Some((period, repeats))` on degenerate token/phrase/sentence cycles while staying immune
+/// to legitimate Markdown tables, ASCII dividers, repeated indentation, and structured code/JSON.
+pub fn detect_repetition_loop(tokens: &[i32], in_thinking: bool) -> Option<(usize, usize)> {
     let n = tokens.len();
     if n < 32 {
-        return false;
+        return None;
     }
     let max_period = 128usize.min(n / 3);
     for period in 1..=max_period {
         let needed_repeats = if in_thinking {
             if period <= 3 {
-                12
+                24
             } else if period <= 12 {
-                5
+                7
             } else if period <= 64 {
-                4
+                5
             } else {
                 3
             }
         } else if period <= 3 {
-            18
+            64
         } else if period <= 12 {
-            7
+            14
         } else if period <= 64 {
-            6
+            8
         } else {
-            4
+            5
         };
         let span = period * needed_repeats;
         if span > n {
@@ -115,10 +116,15 @@ pub fn has_repetition_loop(tokens: &[i32], in_thinking: bool) -> bool {
             }
         }
         if all_match {
-            return true;
+            return Some((period, needed_repeats));
         }
     }
-    false
+    None
+}
+
+#[cfg(test)]
+pub fn has_repetition_loop(tokens: &[i32], in_thinking: bool) -> bool {
+    detect_repetition_loop(tokens, in_thinking).is_some()
 }
 
 /// Inference-time reasoning controller supporting `Max`/`Ultra` (s1 Budget Forcing self-verification),
@@ -242,11 +248,11 @@ impl ThinkingControl {
         };
 
         let force_close_tokens = tokenizer.encode(
-            "\nNow I will present the complete, verified final solution.\n</think>\n",
+            "\nNow I will present the complete, verified final solution.</think>\n",
             true,
         );
         let force_close_tokens_ru = tokenizer.encode(
-            "\nПора зафиксировать полное и проверенное итоговое решение.\n</think>\n",
+            "\nПора зафиксировать полное и проверенное итоговое решение.</think>\n",
             true,
         );
 
@@ -588,6 +594,14 @@ struct ArchivedSession {
     gpu_kvs: Vec<GpuKvSnapshot>,
     approx_bytes: usize,
     last_used_seq: u64,
+}
+
+/// Decide whether rolling back a session of length `full_len` to `fork_pos` represents a genuine
+/// branch/subagent switch worth archiving in DDR5 RAM (versus a minor 1-turn tail diff).
+pub(crate) fn should_archive_branch(full_len: usize, fork_pos: usize) -> bool {
+    let discarded = full_len.saturating_sub(fork_pos);
+    discarded >= 8192
+        || (discarded >= BRANCH_ARCHIVE_MIN_TOKENS && discarded.saturating_mul(5) >= full_len)
 }
 
 fn common_prefix_len(a: &[i32], b: &[i32]) -> usize {
@@ -3453,11 +3467,10 @@ impl Qwen4Engine {
 
         if let Some(cp_idx) = active_cp_idx.filter(|_| active_best_pos >= arch_best_pos && active_best_pos > 0) {
             let cp_pos = self.active_checkpoints[cp_idx].pos;
-            let discarded = self.active_tokens.len().saturating_sub(cp_pos);
             // CRITICAL for multi-agent / subagent interleaving: if a new branch shares only an earlier
-            // prefix (e.g. 12K system prompt) and would discard >= 1024 tokens of the active session
-            // (e.g. a 280K main agent!), archive the active session to DDR5 RAM BEFORE truncating!
-            if discarded >= BRANCH_ARCHIVE_MIN_TOKENS {
+            // prefix (e.g. 12K system prompt) and would discard a substantial session tail, archive
+            // the active session to DDR5 RAM BEFORE truncating! Skip tiny 1-turn tail diffs.
+            if should_archive_branch(self.active_tokens.len(), cp_pos) {
                 let t_arch = Instant::now();
                 let active_len = self.active_tokens.len();
                 self.snapshot_active_to_archive(false)?;
@@ -3489,7 +3502,7 @@ impl Qwen4Engine {
         if let Some((si, ci, cp_pos)) = best_arch {
             let t_swap = Instant::now();
             let mut sess = self.saved_sessions.remove(si);
-            let arch_discarded = sess.tokens.len().saturating_sub(cp_pos);
+            let keep_archived_copy = should_archive_branch(sess.tokens.len(), cp_pos);
             self.snapshot_active_to_archive(true)?;
             let cp_mtp_pos = sess.checkpoints[ci].mtp_pos;
             let cp_rope_delta = sess.checkpoints[ci].rope_delta;
@@ -3511,7 +3524,7 @@ impl Qwen4Engine {
                 }
                 Ok::<(), anyhow::Error>(())
             })?;
-            if arch_discarded >= BRANCH_ARCHIVE_MIN_TOKENS {
+            if keep_archived_copy {
                 // Forking from an early prefix of a long archived session: keep the full archived
                 // session intact in DDR5 RAM while activating only `[0..cp_pos]`!
                 self.active_tokens = sess.tokens[..cp_pos].to_vec();
@@ -4640,6 +4653,7 @@ impl Qwen4Engine {
         let mut think_extensions = 0usize;
         let think_end_id = thinking_ctrl.and_then(|c| c.think_end_id);
         let mut in_thinking = thinking_ctrl.map(|c| c.start_in_thinking).unwrap_or(false);
+        let mut answer_start = 0usize;
 
         let use_mtp = self.gpus[0].weights.mtp.is_some() && self.opts.mtp_draft_steps > 0;
 
@@ -4676,6 +4690,7 @@ impl Qwen4Engine {
                 if in_thinking {
                     if think_end_id == Some(cur_tok) {
                         in_thinking = false;
+                        answer_start = generated.len();
                     } else {
                         think_tokens += 1;
                     }
@@ -4835,6 +4850,7 @@ impl Qwen4Engine {
                     if in_thinking {
                         if think_end_id == Some(t) {
                             in_thinking = false;
+                            answer_start = generated.len();
                         } else {
                             think_tokens += 1;
                         }
@@ -4883,6 +4899,7 @@ impl Qwen4Engine {
                 if in_thinking {
                     if think_end_id == Some(bonus_tok) {
                         in_thinking = false;
+                        answer_start = generated.len();
                     } else {
                         think_tokens += 1;
                     }
@@ -4891,7 +4908,8 @@ impl Qwen4Engine {
 
                 // Graceful `<think>` auto-close on repetition loop, max_thinking_tokens, or answer reserve
                 if in_thinking {
-                    let loop_hit = has_repetition_loop(&generated, true);
+                    let loop_det = detect_repetition_loop(&generated, true);
+                    let loop_hit = loop_det.is_some();
                     let cap_hit = thinking_ctrl
                         .map(|c| c.should_force_close(think_tokens, generated.len(), max_tokens))
                         .unwrap_or(false);
@@ -4910,10 +4928,10 @@ impl Qwen4Engine {
                             && generated.len() + fc.len() <= max_tokens
                             && self.pos + fc.len() + 2 < self.opts.max_seq
                         {
-                            if loop_hit {
+                            if let Some((per, reps)) = loop_det {
                                 eprintln!(
-                                    "[engine] Repetition loop detected inside <think> at gen={} -> cleanly closing </think>",
-                                    generated.len()
+                                    "[engine] Repetition loop detected inside <think> at gen={} (period={} x{}) -> cleanly closing </think>",
+                                    generated.len(), per, reps
                                 );
                             }
                             let mut seq = Vec::with_capacity(1 + fc.len());
@@ -4927,18 +4945,19 @@ impl Qwen4Engine {
                             self.inject_continuation_tokens(&seq[..seq.len() - 1], true)?;
                             cur_tok = *seq.last().unwrap();
                             in_thinking = false;
-                        } else if loop_hit {
+                            answer_start = generated.len();
+                        } else if let Some((per, reps)) = loop_det {
                             eprintln!(
-                                "[engine] Repetition loop detected inside <think> at gen={} (near budget limit) -> stopping",
-                                generated.len()
+                                "[engine] Repetition loop detected inside <think> at gen={} (period={} x{}, near budget limit) -> stopping",
+                                generated.len(), per, reps
                             );
                             break;
                         }
                     }
-                } else if has_repetition_loop(&generated, false) {
+                } else if let Some((per, reps)) = detect_repetition_loop(&generated[answer_start..], false) {
                     eprintln!(
-                        "[engine] Repetition loop detected in response at gen={} -> stopping cleanly",
-                        generated.len()
+                        "[engine] Repetition loop detected in response at gen={} (ans={}, period={} x{}) -> stopping cleanly",
+                        generated.len(), generated.len().saturating_sub(answer_start), per, reps
                     );
                     break;
                 }
@@ -4992,6 +5011,7 @@ impl Qwen4Engine {
                 if in_thinking {
                     if think_end_id == Some(next_tok) {
                         in_thinking = false;
+                        answer_start = generated.len();
                     } else {
                         think_tokens += 1;
                     }
@@ -4999,7 +5019,8 @@ impl Qwen4Engine {
                 cur_tok = next_tok;
 
                 if in_thinking {
-                    let loop_hit = has_repetition_loop(&generated, true);
+                    let loop_det = detect_repetition_loop(&generated, true);
+                    let loop_hit = loop_det.is_some();
                     let cap_hit = thinking_ctrl
                         .map(|c| c.should_force_close(think_tokens, generated.len(), max_tokens))
                         .unwrap_or(false);
@@ -5018,10 +5039,10 @@ impl Qwen4Engine {
                             && generated.len() + fc.len() <= max_tokens
                             && self.pos + fc.len() + 2 < self.opts.max_seq
                         {
-                            if loop_hit {
+                            if let Some((per, reps)) = loop_det {
                                 eprintln!(
-                                    "[engine] Repetition loop detected inside <think> at gen={} -> cleanly closing </think>",
-                                    generated.len()
+                                    "[engine] Repetition loop detected inside <think> at gen={} (period={} x{}) -> cleanly closing </think>",
+                                    generated.len(), per, reps
                                 );
                             }
                             let mut seq = Vec::with_capacity(1 + fc.len());
@@ -5035,18 +5056,19 @@ impl Qwen4Engine {
                             self.inject_continuation_tokens(&seq[..seq.len() - 1], false)?;
                             cur_tok = *seq.last().unwrap();
                             in_thinking = false;
-                        } else if loop_hit {
+                            answer_start = generated.len();
+                        } else if let Some((per, reps)) = loop_det {
                             eprintln!(
-                                "[engine] Repetition loop detected inside <think> at gen={} (near budget limit) -> stopping",
-                                generated.len()
+                                "[engine] Repetition loop detected inside <think> at gen={} (period={} x{}, near budget limit) -> stopping",
+                                generated.len(), per, reps
                             );
                             break;
                         }
                     }
-                } else if has_repetition_loop(&generated, false) {
+                } else if let Some((per, reps)) = detect_repetition_loop(&generated[answer_start..], false) {
                     eprintln!(
-                        "[engine] Repetition loop detected in response at gen={} -> stopping cleanly",
-                        generated.len()
+                        "[engine] Repetition loop detected in response at gen={} (ans={}, period={} x{}) -> stopping cleanly",
+                        generated.len(), generated.len().saturating_sub(answer_start), per, reps
                     );
                     break;
                 }
