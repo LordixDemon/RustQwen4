@@ -2820,6 +2820,51 @@ fn test_tool_result_reordering_reasoning_cache_and_loop_detector() {
 }
 
 #[test]
+fn test_checkpoint_pruning_and_sse_keepalive_disconnect() {
+    use crate::engine::select_kept_checkpoint_indices;
+    use crate::server::ChannelReader;
+    use std::io::Read;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    // 1. Adaptive checkpoint pruning strictly enforces cap (48 active / 12 archived) while ALWAYS
+    // keeping index 0, pinned system+tools fork boundaries (e.g. 12026), and the last 4 checkpoints!
+    let mut positions: Vec<usize> = (1..=300).map(|k| k * 1024).collect();
+    positions.insert(11, 12026);
+    let mut pinned = vec![false; positions.len()];
+    pinned[11] = true; // 12,026 system+tools boundary!
+
+    let kept_active = select_kept_checkpoint_indices(&positions, &pinned, 48, 4);
+    assert_eq!(kept_active.len(), 48);
+    assert!(kept_active.windows(2).all(|w| w[0] < w[1]));
+    assert!(kept_active.contains(&0));
+    assert!(kept_active.contains(&11), "pinned system+tools boundary 12026 must be preserved");
+    for tail in positions.len() - 4..positions.len() {
+        assert!(kept_active.contains(&tail));
+    }
+
+    let kept_arch = select_kept_checkpoint_indices(&positions, &pinned, 12, 4);
+    assert_eq!(kept_arch.len(), 12);
+    assert!(kept_arch.contains(&0));
+    assert!(kept_arch.contains(&11), "pinned boundary must survive archive compaction");
+    assert!(kept_arch.contains(&(positions.len() - 1)));
+
+    // 2. ChannelReader emits `: keep-alive\n\n` on idle timeout and flips `disconnected=true` on Drop!
+    let (_tx, rx) = mpsc::channel::<Vec<u8>>();
+    let disc = Arc::new(AtomicBool::new(false));
+    {
+        let mut reader =
+            ChannelReader::new_with_keepalive(rx, Arc::clone(&disc), Duration::from_millis(25));
+        let mut buf = [0u8; 64];
+        let n = reader.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b": keep-alive\n\n");
+        assert!(!disc.load(Ordering::Acquire));
+    }
+    assert!(disc.load(Ordering::Acquire), "dropping ChannelReader must signal client disconnect");
+}
+
+#[test]
 fn test_gqa8_attention_parity_decode_and_prefill() {
     use half::f16;
     use rand::{Rng, SeedableRng, rngs::StdRng};

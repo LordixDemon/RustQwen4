@@ -308,22 +308,46 @@ struct InferenceJob {
     id: String,
     req: ChatRequest,
     reply: JobReply,
+    disconnected: Arc<AtomicBool>,
 }
 
 /// Bridges an `mpsc::Receiver<Vec<u8>>` into `std::io::Read` for chunked SSE streaming.
-struct ChannelReader {
+/// Emits standard SSE comment keep-alives (`: keep-alive\n\n`) during long prefills/queue waits
+/// so HTTP clients never hit first-byte read timeouts, and sets `disconnected = true` on `Drop`
+/// so the engine immediately aborts prefills/queued jobs for dropped sockets.
+pub(crate) struct ChannelReader {
     rx: mpsc::Receiver<Vec<u8>>,
     buf: Vec<u8>,
     pos: usize,
+    last_emit: Instant,
+    keepalive_interval: Duration,
+    disconnected: Arc<AtomicBool>,
 }
 
 impl ChannelReader {
-    fn new(rx: mpsc::Receiver<Vec<u8>>) -> Self {
+    pub(crate) fn new(rx: mpsc::Receiver<Vec<u8>>, disconnected: Arc<AtomicBool>) -> Self {
+        Self::new_with_keepalive(rx, disconnected, Duration::from_secs(5))
+    }
+
+    pub(crate) fn new_with_keepalive(
+        rx: mpsc::Receiver<Vec<u8>>,
+        disconnected: Arc<AtomicBool>,
+        keepalive_interval: Duration,
+    ) -> Self {
         Self {
             rx,
             buf: Vec::new(),
             pos: 0,
+            last_emit: Instant::now(),
+            keepalive_interval,
+            disconnected,
         }
+    }
+}
+
+impl Drop for ChannelReader {
+    fn drop(&mut self) {
+        self.disconnected.store(true, Ordering::Release);
     }
 }
 
@@ -333,15 +357,29 @@ impl Read for ChannelReader {
             return Ok(0);
         }
         while self.pos >= self.buf.len() {
-            match self.rx.recv() {
+            let elapsed = self.last_emit.elapsed();
+            if elapsed >= self.keepalive_interval {
+                self.buf = b": keep-alive\n\n".to_vec();
+                self.pos = 0;
+                self.last_emit = Instant::now();
+                break;
+            }
+            let wait = self.keepalive_interval.saturating_sub(elapsed);
+            match self.rx.recv_timeout(wait) {
                 Ok(chunk) => {
                     if chunk.is_empty() {
                         continue;
                     }
                     self.buf = chunk;
                     self.pos = 0;
+                    self.last_emit = Instant::now();
                 }
-                Err(_) => return Ok(0),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    self.buf = b": keep-alive\n\n".to_vec();
+                    self.pos = 0;
+                    self.last_emit = Instant::now();
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(0),
             }
         }
         let avail = self.buf.len() - self.pos;
@@ -2487,6 +2525,15 @@ fn process_job(
     shared.busy.store(true, Ordering::SeqCst);
     let _busy_guard = BusyGuard(&shared.busy);
 
+    let disconnected = job.disconnected;
+    if disconnected.load(Ordering::Acquire) {
+        eprintln!(
+            "[req-sse] {} | client disconnected while queued -> skipped",
+            job.id
+        );
+        return;
+    }
+
     let ctk = job.req.chat_template_kwargs.as_ref();
     let effort_str = job
         .req
@@ -2940,16 +2987,23 @@ fn process_job(
                 }
             };
 
-            let res = engine.generate_multimodal_controlled(
+            let aborted_prefill = Arc::clone(&aborted);
+            let disc_prefill = Arc::clone(&disconnected);
+            let disc_stop = Arc::clone(&disconnected);
+            let disc_tok = Arc::clone(&disconnected);
+
+            let res = engine.generate_multimodal_controlled_abortable(
                 &mm_prompt,
                 max_tokens,
                 &mut sampler,
                 true,
                 &checkpoint_hints,
                 Some(&thinking_ctrl),
-                |t| aborted_stop.load(Ordering::Relaxed) || tokenizer.is_stop(t),
+                move || aborted_prefill.load(Ordering::Relaxed) || disc_prefill.load(Ordering::Acquire),
+                |t| aborted_stop.load(Ordering::Relaxed) || disc_stop.load(Ordering::Acquire) || tokenizer.is_stop(t),
                 |tok| {
-                    if aborted.load(Ordering::Relaxed) {
+                    if aborted.load(Ordering::Relaxed) || disc_tok.load(Ordering::Acquire) {
+                        aborted.store(true, Ordering::Relaxed);
                         return;
                     }
                     pending.extend_from_slice(&tokenizer.decode_token_bytes(tok));
@@ -2960,7 +3014,7 @@ fn process_job(
                 },
             );
 
-            if !aborted.load(Ordering::Relaxed) {
+            if !aborted.load(Ordering::Relaxed) && !disconnected.load(Ordering::Acquire) {
                 if !pending.is_empty() {
                     let tail = String::from_utf8_lossy(&pending).into_owned();
                     let deltas = splitter.push(&tail);
@@ -2972,7 +3026,10 @@ fn process_job(
 
             match res {
                 Ok(stats) => {
-                    if !aborted.load(Ordering::Relaxed) && !acc_reasoning.trim().is_empty() {
+                    let was_aborted = aborted.load(Ordering::Relaxed)
+                        || disconnected.load(Ordering::Acquire)
+                        || stats.aborted;
+                    if !was_aborted && !acc_reasoning.trim().is_empty() {
                         let tc_slice = if acc_tool_calls.is_empty() {
                             None
                         } else {
@@ -2998,7 +3055,7 @@ fn process_job(
                     } else {
                         0.0
                     };
-                    let decode_tps = if stats.decode_s > 0.0 {
+                    let decode_tps = if stats.decode_s > 0.0 && n_gen > 0 {
                         n_gen.saturating_sub(1).max(1) as f64 / stats.decode_s
                     } else {
                         0.0
@@ -3017,20 +3074,31 @@ fn process_job(
                     if let Ok(mut st) = shared.stats.lock() {
                         st.requests_served += 1;
                         st.total_tokens_generated += n_gen as u64;
-                        st.last_decode_tps = decode_tps;
-                        st.last_prefill_tps = prefill_tps;
-                        st.last_mtp_accept_pct = mtp_accept_pct;
+                        if decode_tps > 0.0 {
+                            st.last_decode_tps = decode_tps;
+                        }
+                        if prefill_tps > 0.0 {
+                            st.last_prefill_tps = prefill_tps;
+                        }
+                        if stats.mtp_drafted > 0 {
+                            st.last_mtp_accept_pct = mtp_accept_pct;
+                        }
                     }
                     update_cache_status(shared, engine.cache_summary(), stats.cached_tokens, stats.prompt_tokens);
+                    let abort_tag = if was_aborted { " ABORTED" } else { "" };
                     eprintln!(
-                        "[req-sse] {} | effort={} (think={} ext={} rcache={}) | temp={:.2} tools={} calls=[{}]{} | prompt={} (cached={} {:.1}%, eval={}, imgs={} vis={}tok/{:.1}ms) in {:.1}ms | gen={} decode={:.1} tok/s (MTP {:.1}%)",
+                        "[req-sse] {} | effort={} (think={} ext={} rcache={}) | temp={:.2} tools={} calls=[{}]{}{} | prompt={} (cached={} {:.1}%, eval={}, imgs={} vis={}tok/{:.1}ms) in {:.1}ms | gen={} decode={:.1} tok/s (MTP {:.1}%)",
                         job.id, effort.as_str(), stats.thinking_tokens, stats.think_extensions,
-                        built.restored_reasoning_count, eff_temp, n_tools, acc_call_names.join(","), loop_tag,
+                        built.restored_reasoning_count, eff_temp, n_tools, acc_call_names.join(","), loop_tag, abort_tag,
                         stats.prompt_tokens, stats.cached_tokens, cache_hit_pct,
                         stats.evaluated_prompt_tokens, built.image_count, built.vision_tokens, built.vision_encode_ms,
                         stats.prefill_s * 1000.0,
                         n_gen, decode_tps, mtp_accept_pct
                     );
+
+                    if was_aborted {
+                        return;
+                    }
 
                     let final_chunk = serde_json::json!({
                         "id": job.id,
@@ -3184,11 +3252,13 @@ fn handle_http_request(
 
         if want_stream {
             let (chunk_tx, chunk_rx) = mpsc::channel::<Vec<u8>>();
+            let disconnected = Arc::new(AtomicBool::new(false));
             let job = InferenceJob {
                 seq,
                 id,
                 req: parsed,
                 reply: JobReply::Stream(chunk_tx),
+                disconnected: Arc::clone(&disconnected),
             };
             if job_tx.send(job).is_err() {
                 respond_text(req, 503, "application/json; charset=utf-8", r#"{"error":"engine unavailable"}"#);
@@ -3208,7 +3278,7 @@ fn handle_http_request(
                     headers.push(h);
                 }
             }
-            let reader = ChannelReader::new(chunk_rx);
+            let reader = ChannelReader::new(chunk_rx, disconnected);
             let resp = Response::new(StatusCode(200), headers, reader, None, None);
             let _ = req.respond(resp);
             return;
@@ -3219,6 +3289,7 @@ fn handle_http_request(
                 id,
                 req: parsed,
                 reply: JobReply::Json(res_tx),
+                disconnected: Arc::new(AtomicBool::new(false)),
             };
             if job_tx.send(job).is_err() {
                 respond_text(req, 503, "application/json; charset=utf-8", r#"{"error":"engine unavailable"}"#);

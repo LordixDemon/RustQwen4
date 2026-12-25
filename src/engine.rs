@@ -16,10 +16,21 @@ use std::time::Instant;
 const MAX_BATCH: usize = 256;
 const TOPK_LOGITS: usize = 32;
 const CHECKPOINT_STRIDE: usize = 1024;
-const MAX_ACTIVE_CHECKPOINTS: usize = 64;
-const MAX_ARCHIVED_SESSIONS: usize = 6;
-const MAX_ARCHIVED_BYTES: usize = 16 * 1024 * 1024 * 1024; // 16 GiB host DDR5 budget
+const MAX_ACTIVE_CHECKPOINTS: usize = 48;
+const MAX_ARCHIVED_CHECKPOINTS: usize = 12;
+const MAX_ARCHIVED_SESSIONS: usize = 12;
+const DEFAULT_MAX_ARCHIVED_BYTES: usize = 32 * 1024 * 1024 * 1024; // 32 GiB host DDR5 budget (env QWEN4_CACHE_RAM_GB)
+const BRANCH_ARCHIVE_MIN_TOKENS: usize = 1024;
 const QSA_RAW_RING_SLOTS: usize = 512; // power-of-2 ring buffer >= MAX_BATCH + 4
+
+fn max_archived_bytes() -> usize {
+    std::env::var("QWEN4_CACHE_RAM_GB")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&gb| gb >= 1)
+        .map(|gb| gb.saturating_mul(1024 * 1024 * 1024))
+        .unwrap_or(DEFAULT_MAX_ARCHIVED_BYTES)
+}
 
 #[derive(Clone, Default)]
 pub struct PrefixCacheSummary {
@@ -32,6 +43,7 @@ pub struct PrefixCacheSummary {
     pub total_saved_tokens: u64,
 }
 
+#[derive(Clone)]
 struct GpuRecurrentState {
     dn_conv: Vec<Vec<u8>>,
     dn_ssm: Vec<Vec<u8>>,
@@ -39,6 +51,18 @@ struct GpuRecurrentState {
     idx_k_raw: Vec<Vec<u8>>,
     mtp_idx_k_raw: Option<Vec<u8>>,
     mtp_h_cur: Option<Vec<u8>>,
+}
+
+impl GpuRecurrentState {
+    fn byte_len(&self) -> usize {
+        let mut n = self.ple_hist.len();
+        for v in &self.dn_conv { n += v.len(); }
+        for v in &self.dn_ssm { n += v.len(); }
+        for v in &self.idx_k_raw { n += v.len(); }
+        if let Some(v) = &self.mtp_idx_k_raw { n += v.len(); }
+        if let Some(v) = &self.mtp_h_cur { n += v.len(); }
+        n
+    }
 }
 
 pub struct MultimodalPrompt<'a> {
@@ -427,11 +451,100 @@ impl ThinkingControl {
     }
 }
 
+#[derive(Clone)]
 struct PrefixCheckpoint {
     pos: usize,
     mtp_pos: usize,
     rope_delta: i32,
+    pinned: bool,
     gpu_states: Vec<GpuRecurrentState>,
+}
+
+impl PrefixCheckpoint {
+    fn byte_len(&self) -> usize {
+        self.gpu_states.iter().map(|s| s.byte_len()).sum()
+    }
+}
+
+/// Select at most `max_keep` checkpoint indices while ALWAYS preserving:
+/// - index `0` (earliest checkpoint),
+/// - up to `3` earliest `pinned` checkpoints (e.g. shared system+tools prompt boundary for subagents),
+/// - the last `keep_tail` checkpoints (active turn tail),
+/// and distributing the remaining budget evenly across the middle token span.
+pub(crate) fn select_kept_checkpoint_indices(
+    positions: &[usize],
+    pinned: &[bool],
+    max_keep: usize,
+    keep_tail: usize,
+) -> Vec<usize> {
+    let n = positions.len();
+    if n <= max_keep {
+        return (0..n).collect();
+    }
+    if max_keep == 0 {
+        return Vec::new();
+    }
+    let mut selected = vec![false; n];
+    let mut count = 0usize;
+    let mark = |idx: usize, sel: &mut [bool], cnt: &mut usize, cap: usize| {
+        if idx < sel.len() && !sel[idx] && *cnt < cap {
+            sel[idx] = true;
+            *cnt += 1;
+        }
+    };
+
+    // 1. Always preserve the tail (most recent checkpoints)
+    let tail_start = n.saturating_sub(keep_tail.min(max_keep));
+    for idx in (tail_start..n).rev() {
+        mark(idx, &mut selected, &mut count, max_keep);
+    }
+    // 2. Always preserve earliest checkpoint
+    mark(0, &mut selected, &mut count, max_keep);
+    // 3. Preserve up to 3 earliest pinned checkpoints (shared system/tools boundaries)
+    let mut pinned_kept = 0usize;
+    for idx in 0..n {
+        if pinned.get(idx).copied().unwrap_or(false) {
+            if !selected[idx] {
+                mark(idx, &mut selected, &mut count, max_keep);
+            }
+            pinned_kept += 1;
+            if pinned_kept >= 3 || count >= max_keep {
+                break;
+            }
+        }
+    }
+
+    // 4. Fill remaining budget evenly across unselected middle checkpoints by token position
+    let budget = max_keep.saturating_sub(count);
+    if budget > 0 && n > 2 {
+        let min_pos = positions[0];
+        let max_pos = positions[n - 1];
+        let span = max_pos.saturating_sub(min_pos);
+        if span > 0 {
+            for slot in 1..=budget {
+                let target = min_pos + (span as u128 * slot as u128 / (budget as u128 + 1)) as usize;
+                let mut best_idx = None;
+                let mut best_dist = usize::MAX;
+                for idx in 0..n {
+                    if selected[idx] {
+                        continue;
+                    }
+                    let dist = positions[idx].abs_diff(target);
+                    if dist < best_dist {
+                        best_dist = dist;
+                        best_idx = Some(idx);
+                    }
+                }
+                if let Some(idx) = best_idx {
+                    mark(idx, &mut selected, &mut count, max_keep);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    (0..n).filter(|&i| selected[i]).collect()
 }
 
 struct GpuKvSnapshot {
@@ -3140,13 +3253,18 @@ impl Qwen4Engine {
         }
     }
 
-    fn capture_checkpoint(&mut self) -> Result<()> {
+    fn capture_checkpoint(&mut self, pinned: bool) -> Result<()> {
         let pos = self.pos;
         if pos == 0 {
             return Ok(());
         }
-        if self.active_checkpoints.last().map(|c| c.pos) == Some(pos) {
-            return Ok(());
+        if let Some(last) = self.active_checkpoints.last_mut() {
+            if last.pos == pos {
+                if pinned {
+                    last.pinned = true;
+                }
+                return Ok(());
+            }
         }
         let gpus_ref = &self.gpus;
         let gpu_states: Vec<GpuRecurrentState> = std::thread::scope(|scope| {
@@ -3160,21 +3278,25 @@ impl Qwen4Engine {
             pos,
             mtp_pos: self.mtp_pos,
             rope_delta: self.rope_delta,
+            pinned,
             gpu_states,
         });
-        // Prune middle checkpoints if exceeding MAX_ACTIVE_CHECKPOINTS while keeping earliest & latest
+        // Adaptively prune checkpoints to strictly stay <= MAX_ACTIVE_CHECKPOINTS while always
+        // preserving earliest, pinned system/tools boundaries, and the last 4 checkpoints.
         if self.active_checkpoints.len() > MAX_ACTIVE_CHECKPOINTS {
-            let mut keep = Vec::with_capacity(MAX_ACTIVE_CHECKPOINTS);
-            let n = self.active_checkpoints.len();
-            let mut prev_pos = 0usize;
-            for (idx, cp) in self.active_checkpoints.drain(..).enumerate() {
-                let is_edge = idx == 0 || idx >= n.saturating_sub(4);
-                if is_edge || cp.pos.saturating_sub(prev_pos) >= CHECKPOINT_STRIDE * 2 {
-                    prev_pos = cp.pos;
-                    keep.push(cp);
-                }
+            let positions: Vec<usize> = self.active_checkpoints.iter().map(|c| c.pos).collect();
+            let pins: Vec<bool> = self.active_checkpoints.iter().map(|c| c.pinned).collect();
+            let keep_idxs = select_kept_checkpoint_indices(&positions, &pins, MAX_ACTIVE_CHECKPOINTS, 4);
+            let mut keep_mask = vec![false; self.active_checkpoints.len()];
+            for i in keep_idxs {
+                keep_mask[i] = true;
             }
-            self.active_checkpoints = keep;
+            let mut idx = 0usize;
+            self.active_checkpoints.retain(|_| {
+                let k = keep_mask[idx];
+                idx += 1;
+                k
+            });
         }
         Ok(())
     }
@@ -3192,38 +3314,18 @@ impl Qwen4Engine {
         })
     }
 
-    fn archive_active_session(&mut self) -> Result<()> {
-        if self.active_tokens.len() < 128 || self.active_checkpoints.is_empty() {
-            return Ok(());
-        }
-        let kv_len = self.active_tokens.len();
-        let mtp_kv_len = self.active_checkpoints.last().map(|c| c.mtp_pos).unwrap_or(0);
-        let cfg_ref = &self.cfg;
-        let gpus_ref = &self.gpus;
-        let gpu_kvs: Vec<GpuKvSnapshot> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(gpus_ref.len());
-            for g in gpus_ref {
-                handles.push(scope.spawn(move || g.capture_kv_snapshot(cfg_ref, kv_len, mtp_kv_len)));
-            }
-            handles.into_iter().map(|h| h.join().unwrap()).collect::<Result<Vec<_>>>()
-        })?;
-        let mut approx_bytes: usize = gpu_kvs.iter().map(|k| k.byte_len()).sum();
-        approx_bytes += self.active_checkpoints.len() * 68 * 1024 * 1024;
-        self.cache_lru_seq += 1;
-
-        let archived = ArchivedSession {
-            tokens: std::mem::take(&mut self.active_tokens),
-            history_tokens: std::mem::take(&mut self.active_history_tokens),
-            checkpoints: std::mem::take(&mut self.active_checkpoints),
-            gpu_kvs,
-            approx_bytes,
-            last_used_seq: self.cache_lru_seq,
-        };
+    fn push_archived_session(&mut self, archived: ArchivedSession) {
+        // Drop any older archived session that is a prefix (or duplicate) of the newly archived session
+        // so growing sessions replace their stale snapshots instead of duplicating gigabytes in DDR5.
+        self.saved_sessions.retain(|old| {
+            !(old.tokens.len() <= archived.tokens.len()
+                && archived.tokens.starts_with(&old.tokens))
+        });
         self.saved_sessions.push(archived);
 
-        // Enforce LRU count & host DDR5 memory cap
+        let max_bytes = max_archived_bytes();
         while self.saved_sessions.len() > MAX_ARCHIVED_SESSIONS
-            || self.saved_sessions.iter().map(|s| s.approx_bytes).sum::<usize>() > MAX_ARCHIVED_BYTES
+            || self.saved_sessions.iter().map(|s| s.approx_bytes).sum::<usize>() > max_bytes
         {
             if self.saved_sessions.len() <= 1 {
                 break;
@@ -3239,6 +3341,75 @@ impl Qwen4Engine {
                 break;
             }
         }
+    }
+
+    /// Snapshot the current active GPU KV + compacted checkpoints into host DDR5 RAM (`saved_sessions`).
+    /// When `consume_active` is false, preserves `self.active_*` in place (used before truncating to a
+    /// shared prefix when a subagent or second conversation branches off the active session!).
+    fn snapshot_active_to_archive(&mut self, consume_active: bool) -> Result<()> {
+        if self.active_tokens.len() < 128 || self.active_checkpoints.is_empty() {
+            return Ok(());
+        }
+        let kv_len = self.active_tokens.len();
+        let mtp_kv_len = self.active_checkpoints.last().map(|c| c.mtp_pos).unwrap_or(0);
+        let cfg_ref = &self.cfg;
+        let gpus_ref = &self.gpus;
+        let gpu_kvs: Vec<GpuKvSnapshot> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(gpus_ref.len());
+            for g in gpus_ref {
+                handles.push(scope.spawn(move || g.capture_kv_snapshot(cfg_ref, kv_len, mtp_kv_len)));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect::<Result<Vec<_>>>()
+        })?;
+
+        let positions: Vec<usize> = self.active_checkpoints.iter().map(|c| c.pos).collect();
+        let pins: Vec<bool> = self.active_checkpoints.iter().map(|c| c.pinned).collect();
+        let keep_idxs = select_kept_checkpoint_indices(&positions, &pins, MAX_ARCHIVED_CHECKPOINTS, 4);
+
+        let (tokens, history_tokens, checkpoints) = if consume_active {
+            let mut keep_mask = vec![false; self.active_checkpoints.len()];
+            for i in keep_idxs {
+                keep_mask[i] = true;
+            }
+            let mut idx = 0usize;
+            let mut cps = std::mem::take(&mut self.active_checkpoints);
+            cps.retain(|_| {
+                let k = keep_mask[idx];
+                idx += 1;
+                k
+            });
+            (
+                std::mem::take(&mut self.active_tokens),
+                std::mem::take(&mut self.active_history_tokens),
+                cps,
+            )
+        } else {
+            let cps: Vec<PrefixCheckpoint> = keep_idxs
+                .into_iter()
+                .map(|i| self.active_checkpoints[i].clone())
+                .collect();
+            (
+                self.active_tokens.clone(),
+                self.active_history_tokens.clone(),
+                cps,
+            )
+        };
+
+        let kv_bytes: usize = gpu_kvs.iter().map(|k| k.byte_len()).sum();
+        let cp_bytes: usize = checkpoints.iter().map(|c| c.byte_len()).sum();
+        let tok_bytes = (tokens.len() + history_tokens.len()) * std::mem::size_of::<i32>();
+        let approx_bytes = kv_bytes + cp_bytes + tok_bytes;
+        self.cache_lru_seq += 1;
+
+        let archived = ArchivedSession {
+            tokens,
+            history_tokens,
+            checkpoints,
+            gpu_kvs,
+            approx_bytes,
+            last_used_seq: self.cache_lru_seq,
+        };
+        self.push_archived_session(archived);
         Ok(())
     }
 
@@ -3282,6 +3453,23 @@ impl Qwen4Engine {
 
         if let Some(cp_idx) = active_cp_idx.filter(|_| active_best_pos >= arch_best_pos && active_best_pos > 0) {
             let cp_pos = self.active_checkpoints[cp_idx].pos;
+            let discarded = self.active_tokens.len().saturating_sub(cp_pos);
+            // CRITICAL for multi-agent / subagent interleaving: if a new branch shares only an earlier
+            // prefix (e.g. 12K system prompt) and would discard >= 1024 tokens of the active session
+            // (e.g. a 280K main agent!), archive the active session to DDR5 RAM BEFORE truncating!
+            if discarded >= BRANCH_ARCHIVE_MIN_TOKENS {
+                let t_arch = Instant::now();
+                let active_len = self.active_tokens.len();
+                self.snapshot_active_to_archive(false)?;
+                eprintln!(
+                    "[cache] Archived diverged active session ({} tok -> fork @ {}, {} sessions / {:.0} MB in RAM) in {:.1}ms",
+                    active_len,
+                    cp_pos,
+                    self.saved_sessions.len(),
+                    self.saved_sessions.iter().map(|s| s.approx_bytes).sum::<usize>() as f64 / (1024.0 * 1024.0),
+                    t_arch.elapsed().as_secs_f64() * 1000.0
+                );
+            }
             let cp_mtp_pos = self.active_checkpoints[cp_idx].mtp_pos;
             let cp_rope_delta = self.active_checkpoints[cp_idx].rope_delta;
             Self::restore_gpu_states_slice(&self.gpus, &self.active_checkpoints[cp_idx].gpu_states)?;
@@ -3299,8 +3487,10 @@ impl Qwen4Engine {
         }
 
         if let Some((si, ci, cp_pos)) = best_arch {
+            let t_swap = Instant::now();
             let mut sess = self.saved_sessions.remove(si);
-            self.archive_active_session()?;
+            let arch_discarded = sess.tokens.len().saturating_sub(cp_pos);
+            self.snapshot_active_to_archive(true)?;
             let cp_mtp_pos = sess.checkpoints[ci].mtp_pos;
             let cp_rope_delta = sess.checkpoints[ci].rope_delta;
             let cfg_ref = &self.cfg;
@@ -3321,12 +3511,23 @@ impl Qwen4Engine {
                 }
                 Ok::<(), anyhow::Error>(())
             })?;
-            sess.checkpoints.truncate(ci + 1);
-            sess.tokens.truncate(cp_pos);
-            sess.history_tokens.truncate(cp_pos);
-            self.active_tokens = sess.tokens;
-            self.active_history_tokens = sess.history_tokens;
-            self.active_checkpoints = sess.checkpoints;
+            if arch_discarded >= BRANCH_ARCHIVE_MIN_TOKENS {
+                // Forking from an early prefix of a long archived session: keep the full archived
+                // session intact in DDR5 RAM while activating only `[0..cp_pos]`!
+                self.active_tokens = sess.tokens[..cp_pos].to_vec();
+                self.active_history_tokens = sess.history_tokens[..cp_pos].to_vec();
+                self.active_checkpoints = sess.checkpoints[..=ci].to_vec();
+                self.cache_lru_seq += 1;
+                sess.last_used_seq = self.cache_lru_seq;
+                self.saved_sessions.push(sess);
+            } else {
+                sess.checkpoints.truncate(ci + 1);
+                sess.tokens.truncate(cp_pos);
+                sess.history_tokens.truncate(cp_pos);
+                self.active_tokens = sess.tokens;
+                self.active_history_tokens = sess.history_tokens;
+                self.active_checkpoints = sess.checkpoints;
+            }
             self.history_tokens.clear();
             self.history_tokens.extend_from_slice(&real_prompt_tokens[..cp_pos]);
             self.pos = cp_pos;
@@ -3335,11 +3536,18 @@ impl Qwen4Engine {
             self.cache_hits += 1;
             self.ram_session_hits += 1;
             self.total_saved_tokens += cp_pos as u64;
+            eprintln!(
+                "[cache] RAM session hit: restored {} tok in {:.1}ms ({} sessions / {:.0} MB in RAM)",
+                cp_pos,
+                t_swap.elapsed().as_secs_f64() * 1000.0,
+                self.saved_sessions.len(),
+                self.saved_sessions.iter().map(|s| s.approx_bytes).sum::<usize>() as f64 / (1024.0 * 1024.0)
+            );
             return Ok(cp_pos);
         }
 
         // Complete miss: archive current session if valuable, then reset
-        self.archive_active_session()?;
+        self.snapshot_active_to_archive(true)?;
         self.reset_active_state()?;
         Ok(0)
     }
@@ -3826,7 +4034,15 @@ impl Qwen4Engine {
             final_rope_delta: 0,
             image_spans: Vec::new(),
         };
-        self.prefill_from_mm(&mm, start_offset, checkpoint_hints, want_full_logits, record_cache)
+        let (tok, logits, _, _) = self.prefill_from_mm(
+            &mm,
+            start_offset,
+            checkpoint_hints,
+            want_full_logits,
+            record_cache,
+            &|| false,
+        )?;
+        Ok((tok, logits))
     }
 
     fn prefill_from_mm(
@@ -3836,7 +4052,8 @@ impl Qwen4Engine {
         checkpoint_hints: &[usize],
         want_full_logits: bool,
         record_cache: bool,
-    ) -> Result<(i32, Option<Vec<f32>>)> {
+        abort_check: &dyn Fn() -> bool,
+    ) -> Result<(i32, Option<Vec<f32>>, bool, usize)> {
         let prompt_tokens = mm.prompt_tokens;
         if prompt_tokens.is_empty() || start_offset >= prompt_tokens.len() {
             bail!("empty prefill slice: start_offset {} len {}", start_offset, prompt_tokens.len());
@@ -3848,6 +4065,18 @@ impl Qwen4Engine {
         let mut last_res = (0i32, None);
 
         while offset < prompt_tokens.len() {
+            if abort_check() {
+                if record_cache && offset > 0 && offset > last_cp_pos {
+                    let safe_pos = mm.mrope_positions.is_empty()
+                        || (offset < mm.mrope_positions.len()
+                            && mm.mrope_positions[offset][0] == mm.mrope_positions[offset][1]
+                            && mm.mrope_positions[offset][1] == mm.mrope_positions[offset][2]);
+                    if safe_pos {
+                        let _ = self.capture_checkpoint(false);
+                    }
+                }
+                return Ok((0, None, true, offset));
+            }
             let mut end = (offset + MAX_BATCH).min(prompt_tokens.len());
             if record_cache {
                 for &hint in checkpoint_hints {
@@ -3918,14 +4147,17 @@ impl Qwen4Engine {
                         && mm.mrope_positions[end][0] == mm.mrope_positions[end][1]
                         && mm.mrope_positions[end][1] == mm.mrope_positions[end][2]);
                 if safe_pos && (is_hint || is_last || end.saturating_sub(last_cp_pos) >= CHECKPOINT_STRIDE) {
-                    self.capture_checkpoint()?;
+                    // Pin the first 2 system/tools boundary hints so checkpoint pruning never drops
+                    // the shared system-prompt fork point used by subagents!
+                    let pin_hint = checkpoint_hints.iter().take(2).any(|&h| h == end);
+                    self.capture_checkpoint(pin_hint)?;
                     last_cp_pos = end;
                 }
             }
             offset = end;
         }
         self.rope_delta = mm.final_rope_delta;
-        Ok(last_res)
+        Ok((last_res.0, last_res.1, false, offset))
     }
 
     /// Run one MTP speculative draft step (CUDA-Graph accelerated, zero OS thread spawn!)
@@ -4321,10 +4553,39 @@ impl Qwen4Engine {
         checkpoint_hints: &[usize],
         thinking_ctrl: Option<&ThinkingControl>,
         stop_check: impl Fn(i32) -> bool,
+        on_token: F,
+    ) -> Result<GenerationStats>
+    where
+        F: FnMut(i32),
+    {
+        self.generate_multimodal_controlled_abortable(
+            mm,
+            max_tokens,
+            sampler,
+            use_prefix_cache,
+            checkpoint_hints,
+            thinking_ctrl,
+            || false,
+            stop_check,
+            on_token,
+        )
+    }
+
+    pub fn generate_multimodal_controlled_abortable<F, A>(
+        &mut self,
+        mm: &MultimodalPrompt<'_>,
+        max_tokens: usize,
+        sampler: &mut Sampler,
+        use_prefix_cache: bool,
+        checkpoint_hints: &[usize],
+        thinking_ctrl: Option<&ThinkingControl>,
+        abort_check: A,
+        stop_check: impl Fn(i32) -> bool,
         mut on_token: F,
     ) -> Result<GenerationStats>
     where
         F: FnMut(i32),
+        A: Fn() -> bool,
     {
         let prompt_tokens = mm.prompt_tokens;
         sampler.reset();
@@ -4337,15 +4598,31 @@ impl Qwen4Engine {
             self.reset_active_state()?;
             0
         };
-        let evaluated_prompt_tokens = prompt_tokens.len().saturating_sub(cached_tokens);
-        let (first_greedy, _) = self.prefill_from_mm(
+        let (first_greedy, _, prefill_aborted, prefill_end) = self.prefill_from_mm(
             mm,
             cached_tokens,
             checkpoint_hints,
             false,
             use_prefix_cache,
+            &abort_check,
         )?;
         let prefill_s = t_prefill.elapsed().as_secs_f64();
+        let evaluated_prompt_tokens = prefill_end.saturating_sub(cached_tokens);
+        if prefill_aborted {
+            return Ok(GenerationStats {
+                prompt_tokens: prompt_tokens.len(),
+                cached_tokens,
+                evaluated_prompt_tokens,
+                generated_tokens: Vec::new(),
+                prefill_s,
+                decode_s: 0.0,
+                mtp_drafted: 0,
+                mtp_accepted: 0,
+                thinking_tokens: 0,
+                think_extensions: 0,
+                aborted: true,
+            });
+        }
 
         let mut cur_tok = if greedy {
             sampler.record(first_greedy);
@@ -4416,10 +4693,14 @@ impl Qwen4Engine {
                 mtp_accepted: 0,
                 thinking_tokens: 0,
                 think_extensions: 0,
+                aborted: abort_check(),
             });
         }
 
         while generated.len() < max_tokens && self.pos + 4 < self.opts.max_seq {
+            if abort_check() {
+                break;
+            }
             if use_mtp && generated.len() + 1 < max_tokens {
                 let max_k = if greedy { 3 } else { 2 };
                 let k = self.opts.mtp_draft_steps.min(max_k).min(max_tokens - generated.len());
@@ -4782,7 +5063,7 @@ impl Qwen4Engine {
                 if self.history_tokens.len() >= prev_len {
                     self.active_tokens.extend_from_slice(&self.history_tokens[prev_len..]);
                     self.active_history_tokens.extend_from_slice(&self.history_tokens[prev_len..]);
-                    let _ = self.capture_checkpoint();
+                    let _ = self.capture_checkpoint(false);
                 }
             }
         }
@@ -4798,6 +5079,7 @@ impl Qwen4Engine {
             mtp_accepted,
             thinking_tokens: think_tokens,
             think_extensions,
+            aborted: abort_check(),
         })
     }
 
@@ -5178,4 +5460,5 @@ pub struct GenerationStats {
     pub mtp_accepted: usize,
     pub thinking_tokens: usize,
     pub think_extensions: usize,
+    pub aborted: bool,
 }
